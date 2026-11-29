@@ -1426,11 +1426,8 @@ def predict_gbp_jobs(data: GBP_JobsInput, user: str = Depends(require_admin)):
                        {"lfs_divergence": lfs_divergence})
 
 # ---------------------------------------------------------------------------
-# UK LABOUR MARKET TERMINAL — MODULE 1: Pre-News v3 Spike Predictor
-# Spec-locked engine. Every constant is deliberate: changing one changes the
-# gate logic. The browser holds a mirror (v3Engine in the page JS) for instant
-# recalculation; /api/predict-gbp-jobs-v3 is the authoritative copy and the two
-# are compared on every tab load so they cannot silently drift.
+# UK Jobs v3 (pre-news spike predictor): the formula exactly as specified.
+# The browser runs the same maths for instant feedback; this copy is the one that gets published.
 # ---------------------------------------------------------------------------
 V3_WEIGHTS = {"dmp": 0.20, "sal": 0.15, "perm": 0.25, "pmi": 0.20, "paye": 0.12, "adzuna": 0.08}
 V3_LABELS = {
@@ -1441,7 +1438,6 @@ V3_LABELS = {
     "paye":   "HMRC PAYE payrolls change",
     "adzuna": "Adzuna job ads",
 }
-V3_WATCH_BAND = 8.0   # inside this distance of the gate: WATCH, still NO TRADE
 
 class GBP_JobsV3Input(BaseModel):
     user_email: str = ""
@@ -1455,180 +1451,68 @@ class GBP_JobsV3Input(BaseModel):
     pmi_prev: float = 49.9
     paye_k: float = 15.0
     adzuna_pct: float = 1.2
-    perm_kink_tol: float = 0.5
-    perm_level_tol: float = 0.5
 
 def _v3c(v: float) -> float:
     return max(-100.0, min(100.0, v))
 
-V3_KINK_AT = 3.0
-V3_KINK_TOL = 0.5
-V3_LEVEL_TOL = 0.5
-
-def _v3_perm_multiplier(delta: float, tol: float):
-    """Placements momentum multiplier with a tolerance band around |delta| = 3.0.
-
-    The raw spec steps 5x -> 10x at exactly |delta| = 3.0, which moves s_perm by about
-    15 points (3.8 composite points) on a 0.01 input change and makes the signal flip
-    at the boundary. Inside the band the multiplier ramps linearly, so the score is
-    continuous; outside it, both calibrated regimes (5x below, 10x above) are untouched.
-    tol = 0 reproduces the original step exactly.
-
-    Returns (multiplier, state) with state in {"below", "band", "above"}.
-    """
-    a = abs(delta)
-    lo, hi = V3_KINK_AT - tol, V3_KINK_AT + tol
-    if tol <= 0 or a <= lo:
-        if a >= V3_KINK_AT:
-            return 10.0, "above"
-        return 5.0, "below"
-    if a >= hi:
-        return 10.0, "above"
-    return 5.0 + 5.0 * ((a - lo) / (hi - lo)), "band"
-
 def _v3_engine(d) -> dict:
-    """The v3 formula exactly as specified. Normalisation, then the four-rule gate
-    in priority order, then the verdict. No smoothing, no extra terms."""
+    # 1. normalise each indicator to -100..+100
     perm_delta = d.rec_perm_curr - d.rec_perm_prev
-    kink_tol = max(0.0, min(2.0, float(getattr(d, "perm_kink_tol", V3_KINK_TOL))))
-    perm_mult, perm_kink_state = _v3_perm_multiplier(perm_delta, kink_tol)
-
+    perm_mom = perm_delta * (10 if abs(perm_delta) >= 3.0 else 5)
     s = {
         "dmp":    _v3c((d.dmp_curr - 3.5) * 40 + (d.dmp_curr - d.dmp_prev) * 20),
         "sal":    _v3c((d.rec_sal_curr - 50) * 10 + (d.rec_sal_curr - d.rec_sal_prev) * 5),
-        "perm":   _v3c((d.rec_perm_curr - 50) * 10 + perm_delta * perm_mult),
+        "perm":   _v3c((d.rec_perm_curr - 50) * 10 + perm_mom),
         "pmi":    _v3c((d.pmi_curr - 50) * 15 + (d.pmi_curr - d.pmi_prev) * 10),
         "paye":   _v3c((d.paye_k / 30.0) * 100),
         "adzuna": _v3c((d.adzuna_pct / 5.0) * 100),
     }
+    # 2. weighted composite
     composite = sum(s[k] * V3_WEIGHTS[k] for k in s)
     pos_count = sum(1 for k in s if s[k] > 0)
     neg_count = sum(1 for k in s if s[k] < 0)
 
-    level_tol = max(0.0, min(2.0, float(getattr(d, "perm_level_tol", V3_LEVEL_TOL))))
-    wage_override = (d.dmp_curr >= 5.0 and d.rec_sal_curr >= 57.0 and composite > 0)
-    if level_tol > 0 and abs(d.rec_perm_curr - 50.0) < level_tol:
-        # placements are inside the band around 50: their side of the line is not
-        # resolved, so a PAYE/placements split is treated as unresolved, never as
-        # agreement. Unresolved keeps the wide gate.
-        divergence = (d.paye_k != 0)
-        divergence_state = "band"
-    else:
-        divergence = (d.paye_k > 0 and d.rec_perm_curr < 50) or (d.paye_k < 0 and d.rec_perm_curr > 50)
-        divergence_state = "clear"
-    vol_confirmed = ((d.paye_k <= -20 and d.rec_perm_curr <= 48)
-                     or (d.paye_k >= 20 and d.rec_perm_curr >= 52))
-    unanimous = (pos_count >= 5) or (neg_count >= 5)
-
+    # 3. gate, first matching rule wins
+    wage_override = d.dmp_curr >= 5.0 and d.rec_sal_curr >= 57.0 and composite > 0
+    divergence = (d.paye_k > 0 and d.rec_perm_curr < 50) or (d.paye_k < 0 and d.rec_perm_curr > 50)
+    vol_confirmed = (d.paye_k <= -20 and d.rec_perm_curr <= 48) or (d.paye_k >= 20 and d.rec_perm_curr >= 52)
+    unanimous = pos_count >= 5 or neg_count >= 5
     if wage_override:
-        gate, rule, code = 22.0, "Wage Override (±22)", "WAGE_OVERRIDE"
+        gate, rule = 22.0, "Wage Override (±22)"
     elif divergence:
-        gate, rule, code = 32.0, "LFS Divergence Filter (±32)", "DIVERGENCE"
+        gate, rule = 32.0, "LFS Divergence Filter (±32)"
     elif vol_confirmed or unanimous:
-        gate, rule, code = 20.0, "Confirmed Breadth/Volume (±20)", "BREADTH"
+        gate, rule = 20.0, "Confirmed Breadth/Volume (±20)"
     else:
-        gate, rule, code = 25.0, "Standard Baseline Gate (±25)", "BASELINE"
+        gate, rule = 25.0, "Standard Baseline Gate (±25)"
 
+    # 4. verdict
     if composite >= gate:
-        verdict, vcode = "UPSIDE SPIKE", "UPSIDE"
+        verdict, vcode, bias, bias_dir = "UPSIDE SPIKE", "UPSIDE", "HOTTER", 1
+        summary = f"Composite {composite:+.2f} is above the +{gate:g} gate ({rule}). Lean GBP up once the print confirms."
     elif composite <= -gate:
-        verdict, vcode = "DOWNSIDE SPIKE", "DOWNSIDE"
+        verdict, vcode, bias, bias_dir = "DOWNSIDE SPIKE", "DOWNSIDE", "COOLER", -1
+        summary = f"Composite {composite:+.2f} is below the -{gate:g} gate ({rule}). Lean GBP down once the print confirms."
     else:
-        verdict, vcode = "NO TRADE", "NO_TRADE"
+        verdict, vcode, bias, bias_dir = "NO TRADE", "NO_TRADE", "NEUTRAL", 0
+        summary = f"Composite {composite:+.2f} is inside the ±{gate:g} gate ({rule}). No pre-news edge: stand aside and let the print decide."
 
-    headroom = round(gate - abs(composite), 2)          # >0 means inside the gate
-    watch = (vcode == "NO_TRADE") and (headroom <= V3_WATCH_BAND)
-
-    breakdown = []
-    for k in ("dmp", "sal", "perm", "pmi", "paye", "adzuna"):
-        breakdown.append({
-            "key": k,
-            "label": V3_LABELS[k],
-            "score": round(s[k], 2),
-            "weight": V3_WEIGHTS[k],
-            "contribution": round(s[k] * V3_WEIGHTS[k], 4),
-        })
-
-    notes = []
-    if divergence:
-        notes.append("PAYE %+gK against placements %.1f: the LFS Divergence Filter outranks every other rule and holds the gate open at ±32."
-                     % (d.paye_k, d.rec_perm_curr))
-    if divergence and unanimous:
-        notes.append("Breadth is %d-of-6 (%s) which would normally give ±20, but the divergence rule sits higher in the priority order."
-                     % (pos_count if pos_count >= neg_count else neg_count,
-                        "positive" if pos_count >= neg_count else "negative"))
-    if perm_kink_state == "band":
-        notes.append("Placements momentum %+.2f is inside the tolerance band, so the multiplier is blended at %.2fx "
-                     "instead of stepping between 5x and 10x." % (perm_delta, perm_mult))
-    if kink_tol <= 0 and abs(abs(perm_delta) - V3_KINK_AT) < 0.15:
-        notes.append("Tolerance band is off: the multiplier is a hard step at |Δ| = 3.0, so s_perm can jump about 15 points on a 0.05 input move.")
-    if divergence_state == "band":
-        notes.append("Placements %.2f sit inside the ±%.2f band around 50, so the PAYE split is unresolved rather than agreed: "
-                     "the gate stays wide at ±%.0f." % (d.rec_perm_curr, level_tol, gate))
-    if level_tol <= 0 and abs(d.rec_perm_curr - 50.0) < 0.15:
-        notes.append("Boundary band is off: at exactly 50.00 the divergence test stops firing and the gate can drop from ±32 to ±20.")
-    if watch:
-        notes.append("Score is %.2f inside the gate — lean exists, signal does not." % headroom)
-
-    bias_dir = 1 if vcode == "UPSIDE" else (-1 if vcode == "DOWNSIDE" else 0)
     mult = 0.55 if bias_dir == 0 else (1.2 if abs(composite) >= gate + 20 else 0.9)
     assets = [
         {"pair": "GBP/JPY", "base": 110, "inv": False, "note": "Wage prints move BoE pricing; let the first 5m candle settle"},
         {"pair": "GBP/USD", "base": 75,  "inv": False, "note": "Follows UK 2Y gilt repricing after the print"},
-        {"pair": "EUR/GBP", "base": 45,  "inv": True,  "note": "Inverse leg; skip on Eurozone news days (rule pending data)"},
+        {"pair": "EUR/GBP", "base": 45,  "inv": True,  "note": "Inverse leg; thin liquidity around the 07:00 UK release"},
     ]
-
-    if vcode == "UPSIDE":
-        summary = ("UK labour-market proxies lean above consensus (v3 composite %+.2f against a ±%g gate; %s). "
-                   "Lean GBP up once the print confirms." % (composite, gate, rule))
-    elif vcode == "DOWNSIDE":
-        summary = ("UK labour-market proxies lean below consensus (v3 composite %+.2f against a ±%g gate; %s). "
-                   "Lean GBP down once the print confirms." % (composite, gate, rule))
-    else:
-        summary = ("v3 composite %+.2f sits inside the ±%g gate (%s), so there is no pre-news edge. "
-                   "Stand aside and let the print decide." % (composite, gate, rule))
-
     return {
-        "model": "UK Jobs v3 (pre-news spike predictor)",
-        "version": "v3",
-        "inputs": d.model_dump() if hasattr(d, "model_dump") else d.dict(),
-        "subscores": {k: round(v, 2) for k, v in s.items()},
-        "breakdown": breakdown,
-        "composite": round(composite, 2),
-        "gate": gate,
-        "gate_rule": rule,
-        "gate_code": code,
-        "pos_count": pos_count,
-        "neg_count": neg_count,
-        "headroom": headroom,
-        "watch": watch,
-        "verdict": verdict,
-        "verdict_code": vcode,
-        "bias": "HOTTER" if vcode == "UPSIDE" else ("COOLER" if vcode == "DOWNSIDE" else "NEUTRAL"),
-        "bias_dir": bias_dir,
-        "mult": mult,
-        "tier": "TIER 1 " if bias_dir != 0 and abs(composite) >= gate + 20 else ("TIER 2 " if bias_dir != 0 else ""),
-        "flags": {
-            "wage_override": wage_override,
-            "divergence": divergence,
-            "vol_confirmed": vol_confirmed,
-            "unanimous": unanimous,
-            "perm_delta": round(perm_delta, 4),
-            "perm_multiplier": round(perm_mult, 4),
-            "kink_tolerance": kink_tol,
-            "kink_state": perm_kink_state,
-            "level_tolerance": level_tol,
-            "divergence_state": divergence_state,
-        },
-        "notes": notes,
+        "model": "UK Jobs v3", "composite": round(composite, 2), "gate": gate, "gate_rule": rule,
+        "verdict": verdict, "verdict_code": vcode, "pos_count": pos_count, "neg_count": neg_count,
+        "breakdown": [{"key": k, "label": V3_LABELS[k], "score": round(s[k], 2), "weight": V3_WEIGHTS[k],
+                       "contribution": round(s[k] * V3_WEIGHTS[k], 4)} for k in V3_WEIGHTS],
         "pairs": _spike_rows(assets, bias_dir, mult, "NO-TRADE / LOW EDGE"),
-        # legacy-shaped fields so the existing publish-to-clients and ledger path,
-        # built for the retired V2 payload, keeps working unchanged
-        "score": round(composite, 1),
-        "buffer": gate,
-        "confidence": min(85, round(50 + abs(composite) * 0.44)),
-        "summary": summary,
-        "untested": [],
+        # same shape as the other modules, so publishing to clients and the ledger work unchanged
+        "bias": bias, "tier": rule, "score": round(composite, 1), "buffer": gate,
+        "confidence": min(85, round(50 + abs(composite) * 0.44)), "summary": summary,
+        "inputs": d.model_dump() if hasattr(d, "model_dump") else d.dict(),
     }
 
 @app.post("/api/predict-gbp-jobs-v3")
@@ -3409,14 +3293,8 @@ def index():
   .cur-filter { display: flex; gap: 0.5rem; flex-wrap: wrap; margin-bottom: 0.9rem; }
   .cur-chip { padding: 0.5rem 1rem; border-radius: 999px; border: 1px solid var(--border); background: var(--card); color: var(--muted); font-weight: 800; cursor: pointer; font-size: 0.85rem; }
   .cur-chip.active { border-color: var(--gold); color: var(--gold-bright); background: #04140f; }
-  /* ---- UK Labour Market Terminal: Module 1 / Module 2 ---- */
-  .v3-sub { font-size: 0.8rem; color: var(--muted); margin-bottom: 0.9rem; }
-  .v3-kpi { display: grid; grid-template-columns: repeat(2, 1fr); gap: 0.6rem; margin-bottom: 1rem; }
-  .v3-tile { background: #04140f; border: 1px solid var(--border); border-radius: 10px; padding: 0.7rem 0.8rem; }
-  .v3-tile .k { font-size: 0.66rem; letter-spacing: 1.2px; text-transform: uppercase; color: var(--muted); font-weight: 800; }
-  .v3-tile .v { font-size: 1.3rem; font-weight: 900; font-variant-numeric: tabular-nums; line-height: 1.25; }
-  .v3-tile .s { font-size: 0.7rem; color: var(--muted); }
-  .v3-gauge { position: relative; height: 62px; margin: 0.6rem 0 0.9rem; }
+  /* ---- UK Jobs v3: score gauge (everything else reuses the standard card styles) ---- */
+  .v3-gauge { position: relative; height: 62px; margin: 0.6rem 0 1.1rem; }
   .v3-track { position: absolute; top: 22px; left: 0; right: 0; height: 16px; border-radius: 8px; border: 1px solid var(--border);
               background: linear-gradient(90deg, #7f1d1d 0%, #3f2a12 34%, #1b3a2c 50%, #3f2a12 66%, #14532d 100%); }
   .v3-band { position: absolute; top: 17px; height: 26px; border-radius: 7px; background: rgba(212,175,55,0.16);
@@ -3427,46 +3305,7 @@ def index():
                     font-weight: 900; color: var(--gold-bright); white-space: nowrap; }
   .v3-scale { position: absolute; bottom: -10px; left: 0; right: 0; height: 10px; font-size: 0.62rem; color: var(--muted); }
   .v3-scale span { position: absolute; transform: translateX(-50%); white-space: nowrap; }
-  .badge-up { background: rgba(16,185,129,0.16); border: 1px solid var(--green); color: #6ee7b7; }
-  .badge-down { background: rgba(239,68,68,0.16); border: 1px solid var(--red); color: #fca5a5; }
-  .badge-flat { background: rgba(245,158,11,0.16); border: 1px solid var(--amber); color: #fcd34d; }
-  .badge-watch { background: rgba(245,158,11,0.10); border: 1px dashed var(--amber); color: #fcd34d; }
-  .v3-badge { display: inline-block; padding: 0.28rem 0.7rem; border-radius: 999px; font-size: 0.82rem; font-weight: 900; letter-spacing: 0.4px; }
-  .v3-tier { font-size: 0.72rem; color: var(--muted); font-weight: 700; }
   table.v3-table td.num, table.v3-table th.num { text-align: right; font-variant-numeric: tabular-nums; }
-  .mini-bar { position: relative; height: 8px; width: 84px; background: #04140f; border: 1px solid var(--border);
-              border-radius: 4px; overflow: hidden; }
-  .mini-bar::after { content: ""; position: absolute; left: 50%; top: 0; bottom: 0; width: 1px; background: var(--border); }
-  .mini-bar i { position: absolute; top: 0; bottom: 0; }
-  .mini-bar i.pos { left: 50%; background: var(--green); }
-  .mini-bar i.neg { right: 50%; background: var(--red); }
-  .v3-inline-actions { display: flex; gap: 0.5rem; flex-wrap: wrap; margin-top: 0.85rem; }
-  .v3-parity { font-size: 0.75rem; color: var(--muted); margin-top: 0.55rem; }
-  .v3-rec { margin-top: 0.9rem; padding: 0.75rem 0.85rem; background: #04140f; border: 1px solid var(--border);
-            border-radius: 8px; font-size: 0.8rem; }
-  .v3-notes { margin-top: 0.9rem; font-size: 0.8rem; color: var(--muted); }
-  .v3-notes summary { cursor: pointer; color: var(--gold-bright); font-weight: 700; }
-  .v3-notes ul { margin: 0.5rem 0 0 1.1rem; }
-  .v3-notes li { margin-bottom: 0.3rem; }
-  .m2-card { border-color: var(--gold); }
-  .m2-empty { text-align: center; padding: 1.4rem 1rem; border: 1px dashed var(--border); border-radius: 10px; background: #04140f; }
-  .m2-empty p { font-size: 0.85rem; color: var(--muted); margin-bottom: 0.9rem; }
-  .m2-banner { padding: 0.7rem 0.85rem; border-radius: 8px; font-size: 0.8rem; margin-bottom: 0.9rem; line-height: 1.45; }
-  .m2-banner.block { background: rgba(239,68,68,0.10); border: 1px solid var(--red); color: #fecaca; }
-  .m2-banner.info { background: rgba(212,175,55,0.10); border: 1px solid var(--gold); color: var(--gold-bright); }
-  .m2-banner.ok { background: rgba(16,185,129,0.10); border: 1px solid var(--green); color: #a7f3d0; }
-  .untested { display: inline-block; padding: 0.1rem 0.45rem; border: 1px dashed var(--amber); border-radius: 999px;
-              color: #fcd34d; font-size: 0.66rem; font-weight: 800; letter-spacing: 0.3px; }
-  .missing { display: inline-block; padding: 0.1rem 0.45rem; border: 1px solid var(--red); border-radius: 999px;
-             color: #fca5a5; font-size: 0.66rem; font-weight: 800; letter-spacing: 0.3px; }
-  .m2-grid { display: grid; grid-template-columns: 1fr 1fr; gap: 0.6rem; margin-bottom: 0.9rem; }
-  @media (max-width: 760px) { .m2-grid { grid-template-columns: 1fr; } }
-  .m2-sec { margin-top: 1rem; }
-  .m2-sec > h3 { font-size: 0.82rem; color: var(--gold-bright); text-transform: uppercase; letter-spacing: 1px; margin-bottom: 0.5rem; }
-  .m2-scroll { overflow-x: auto; }
-  .m2-ticket { border: 1px dashed var(--red); border-radius: 8px; padding: 0.85rem; background: rgba(239,68,68,0.06); }
-  .m2-ticket h4 { color: #fca5a5; font-size: 0.85rem; margin-bottom: 0.4rem; }
-  .m2-ticket p { font-size: 0.8rem; color: #fecaca; }
   .pill { display: inline-block; padding: 0.15rem 0.55rem; border-radius: 999px; font-size: 0.72rem; font-weight: 800; border: 1px solid var(--border); }
   .pill.up { color: var(--gold-bright); border-color: var(--gold); }
   .pill.live { color: #fff; background: #7f1d1d; border-color: var(--red); }
@@ -4538,24 +4377,21 @@ def index():
     },
     GBP_JOBS_V3: {
       cur: "GBP", prefix: "gbpj3", api: "/api/predict-gbp-jobs-v3",
-      title: "UK Labour Market — v3 Spike Predictor", heading: "Pre-News v3 Leading Proxies",
-      tabLabel: "🇬🇧 UK Jobs V3 — Spike",
+      title: "UK Jobs v3 — Spike Predictor", heading: "UK Jobs v3 Leading Proxies",
+      tabLabel: "🇬🇧 UK Jobs v3",
       fields: [
-        ["dmp_curr", "BoE DMP Wage Expectations — current (%)", 4.2, 0.1],
-        ["dmp_prev", "BoE DMP Wage Expectations — previous (%)", 4.2, 0.1],
-        ["rec_sal_curr", "REC Starting Salaries — current", 53.5, 0.1],
+        ["dmp_curr", "BoE DMP Wage Expectations (%) — current [20%]", 4.2, 0.1],
+        ["dmp_prev", "BoE DMP Wage Expectations (%) — previous", 4.2, 0.1],
+        ["rec_sal_curr", "REC Starting Salaries — current [15%]", 53.5, 0.1],
         ["rec_sal_prev", "REC Starting Salaries — previous", 52.0, 0.1],
-        ["rec_perm_curr", "REC Permanent Placements — current", 48.5, 0.1],
+        ["rec_perm_curr", "REC Permanent Placements — current [25%]", 48.5, 0.1],
         ["rec_perm_prev", "REC Permanent Placements — previous", 47.0, 0.1],
-        ["perm_kink_tol", "Tolerance band — placements momentum kink at |Δ| = 3.0 (±)", 0.5, 0.1],
-        ["perm_level_tol", "Tolerance band — placements level around 50 (±)", 0.5, 0.1],
-        ["pmi_curr", "UK PMI Employment — current", 50.8, 0.1],
+        ["pmi_curr", "UK PMI Employment — current [20%]", 50.8, 0.1],
         ["pmi_prev", "UK PMI Employment — previous", 49.9, 0.1],
-        ["paye_k", "HMRC PAYE Payrolls Change (K)", 15.0, 1],
-        ["adzuna_pct", "Adzuna Job Ads (% Δ)", 1.2, 0.1]
+        ["paye_k", "HMRC PAYE Payrolls Change (K) [12%]", 15.0, 1],
+        ["adzuna_pct", "Adzuna Job Ads (% Δ) [8%]", 1.2, 0.1]
       ],
       checks: [],
-      note: "v3 sits alongside the installed V2 model. Same weights, different normalisation: v3 reads placements against the 50 level and runs four gate rules.",
       labels: { up: "UPSIDE SPIKE", down: "DOWNSIDE SPIKE", flat: "NO TRADE" }
     },
     EUR_CPI: {
@@ -4713,48 +4549,30 @@ def index():
   }
 
   // ==========================================================================
-  // UK LABOUR MARKET TERMINAL
-  //   MODULE 1 — Pre-News v3 Spike Predictor. The browser mirrors the server
-  //              engine (/api/predict-gbp-jobs-v3) so the gauge moves on every
-  //              keystroke; the two are compared on each sync so they cannot drift.
-  //   MODULE 2 — Post-News Trader Execution Matrix. Shell only: the decoder can
-  //              not be calibrated until the FX + consensus data exists (see the
-  //              audit block). Every unset parameter is shown as MISSING, never
-  //              as a guess.
+  // UK Jobs v3: Module 1 (pre-news spike predictor) and Module 2 (post-news matrix).
+  // Same layout as the other modules. The browser recalculates as you type; the server copy
+  // (/api/predict-gbp-jobs-v3) runs a moment later and is the one that gets published.
   // ==========================================================================
-  const V3_W = { dmp: 0.20, sal: 0.15, perm: 0.25, pmi: 0.20, paye: 0.12, adzuna: 0.08 };
   const V3_ORDER = ["dmp", "sal", "perm", "pmi", "paye", "adzuna"];
-  const V3_LABEL = {
-    dmp: "BoE DMP wage expectations", sal: "REC starting salaries", perm: "REC permanent placements",
-    pmi: "UK PMI employment", paye: "HMRC PAYE payrolls change", adzuna: "Adzuna job ads"
-  };
-  const V3_WATCH = 8;
-  const V3_DEFAULTS = { dmp_curr: 4.2, dmp_prev: 4.2, rec_sal_curr: 53.5, rec_sal_prev: 52.0,
-                        rec_perm_curr: 48.5, rec_perm_prev: 47.0, pmi_curr: 50.8, pmi_prev: 49.9,
-                        paye_k: 15, adzuna_pct: 1.2, perm_kink_tol: 0.5, perm_level_tol: 0.5 };
-  const V3_STATE = { live: null, locked: null, matrix: false, dryRan: false, parity: "", server: null };
+  const V3_W = { dmp: 0.20, sal: 0.15, perm: 0.25, pmi: 0.20, paye: 0.12, adzuna: 0.08 };
+  const V3_LABEL = { dmp: "BoE DMP wage expectations", sal: "REC starting salaries", perm: "REC permanent placements",
+                     pmi: "UK PMI employment", paye: "HMRC PAYE payrolls change", adzuna: "Adzuna job ads" };
+  const V3_DEFAULTS = { dmp_curr: 4.2, dmp_prev: 4.2, rec_sal_curr: 53.5, rec_sal_prev: 52.0, rec_perm_curr: 48.5,
+                        rec_perm_prev: 47.0, pmi_curr: 50.8, pmi_prev: 49.9, paye_k: 15, adzuna_pct: 1.2 };
+  // Module 2 reads this: { composite, gate, verdict, ... } from the latest calculation
+  const V3_STATE = { live: null, matrix: false };
+  let v3Timer = null;
 
   function v3c(v) { return Math.max(-100, Math.min(100, v)); }
-
-  // Mirror of _v3_perm_multiplier: 5x below the band, 10x above it, linear inside.
-  // tol = 0 reproduces the raw spec step at |delta| = 3.0.
-  function v3PermMult(delta, tol) {
-    const a = Math.abs(delta), lo = 3 - tol, hi = 3 + tol;
-    if (!(tol > 0) || a <= lo) { return { m: a >= 3 ? 10 : 5, state: a >= 3 ? "above" : "below" }; }
-    if (a >= hi) { return { m: 10, state: "above" }; }
-    return { m: 5 + 5 * ((a - lo) / (hi - lo)), state: "band" };
-  }
+  const v3Sign = n => (n >= 0 ? "+" : "") + n.toFixed(2);
 
   function v3Engine(i) {
     const permDelta = i.rec_perm_curr - i.rec_perm_prev;
-    const kinkTol = Math.max(0, Math.min(2, isFinite(i.perm_kink_tol) ? i.perm_kink_tol : 0.5));
-    const levelTol = Math.max(0, Math.min(2, isFinite(i.perm_level_tol) ? i.perm_level_tol : 0.5));
-    const pm = v3PermMult(permDelta, kinkTol);
-    const permMult = pm.m;
+    const permMom = permDelta * (Math.abs(permDelta) >= 3.0 ? 10 : 5);
     const s = {
       dmp: v3c((i.dmp_curr - 3.5) * 40 + (i.dmp_curr - i.dmp_prev) * 20),
       sal: v3c((i.rec_sal_curr - 50) * 10 + (i.rec_sal_curr - i.rec_sal_prev) * 5),
-      perm: v3c((i.rec_perm_curr - 50) * 10 + permDelta * permMult),
+      perm: v3c((i.rec_perm_curr - 50) * 10 + permMom),
       pmi: v3c((i.pmi_curr - 50) * 15 + (i.pmi_curr - i.pmi_prev) * 10),
       paye: v3c((i.paye_k / 30.0) * 100),
       adzuna: v3c((i.adzuna_pct / 5.0) * 100)
@@ -4762,401 +4580,155 @@ def index():
     const composite = V3_ORDER.reduce((a, k) => a + s[k] * V3_W[k], 0);
     const pos = V3_ORDER.filter(k => s[k] > 0).length;
     const neg = V3_ORDER.filter(k => s[k] < 0).length;
-    const wage = (i.dmp_curr >= 5.0 && i.rec_sal_curr >= 57.0 && composite > 0);
-    const nearFifty = (levelTol > 0) && (Math.abs(i.rec_perm_curr - 50) < levelTol);
-    const div = nearFifty ? (i.paye_k !== 0)
-                          : ((i.paye_k > 0 && i.rec_perm_curr < 50) || (i.paye_k < 0 && i.rec_perm_curr > 50));
-    const divState = nearFifty ? "band" : "clear";
+    const wage = i.dmp_curr >= 5.0 && i.rec_sal_curr >= 57.0 && composite > 0;
+    const div = (i.paye_k > 0 && i.rec_perm_curr < 50) || (i.paye_k < 0 && i.rec_perm_curr > 50);
     const vol = (i.paye_k <= -20 && i.rec_perm_curr <= 48) || (i.paye_k >= 20 && i.rec_perm_curr >= 52);
-    const unan = (pos >= 5 || neg >= 5);
-    let gate, rule, code;
-    if (wage) { gate = 22; rule = "Wage Override (±22)"; code = "WAGE_OVERRIDE"; }
-    else if (div) { gate = 32; rule = "LFS Divergence Filter (±32)"; code = "DIVERGENCE"; }
-    else if (vol || unan) { gate = 20; rule = "Confirmed Breadth/Volume (±20)"; code = "BREADTH"; }
-    else { gate = 25; rule = "Standard Baseline Gate (±25)"; code = "BASELINE"; }
-    let verdict, vcode;
-    if (composite >= gate) { verdict = "UPSIDE SPIKE"; vcode = "UPSIDE"; }
-    else if (composite <= -gate) { verdict = "DOWNSIDE SPIKE"; vcode = "DOWNSIDE"; }
-    else { verdict = "NO TRADE"; vcode = "NO_TRADE"; }
-    const headroom = gate - Math.abs(composite);
-    const watch = (vcode === "NO_TRADE" && headroom <= V3_WATCH);
-    const breakdown = V3_ORDER.map(k => ({ key: k, label: V3_LABEL[k], score: s[k], weight: V3_W[k], contribution: s[k] * V3_W[k] }));
-    const notes = [];
-    if (div) notes.push("PAYE " + (i.paye_k >= 0 ? "+" : "") + i.paye_k + "K against placements " + i.rec_perm_curr.toFixed(1)
-      + ": the LFS Divergence Filter outranks every other rule and holds the gate open at ±32.");
-    if (div && unan) notes.push("Breadth is " + Math.max(pos, neg) + "-of-6, which would normally give ±20, but the divergence rule sits higher in the priority order.");
-    if (pm.state === "band") notes.push("Placements momentum " + (permDelta >= 0 ? "+" : "") + permDelta.toFixed(2)
-      + " is inside the ±" + kinkTol.toFixed(2) + " tolerance band, so the multiplier is blended at " + permMult.toFixed(2) + "x instead of stepping between 5x and 10x.");
-    if (kinkTol <= 0 && Math.abs(Math.abs(permDelta) - 3.0) < 0.15) notes.push("Tolerance band is off: the multiplier is a hard step at |Δ| = 3.0, so s_perm can jump about 15 points on a 0.05 input move.");
-    if (divState === "band") notes.push("Placements " + i.rec_perm_curr.toFixed(2) + " sit inside the ±" + levelTol.toFixed(2)
-      + " band around 50, so the PAYE split is unresolved rather than agreed: the gate stays wide at ±" + gate + ".");
-    if (levelTol <= 0 && Math.abs(i.rec_perm_curr - 50) < 0.15) notes.push("Boundary band is off: at exactly 50.00 the divergence test stops firing and the gate can drop from ±32 to ±20.");
-    if (watch) notes.push("Composite is " + headroom.toFixed(2) + " inside the gate: a lean exists, a signal does not.");
-    return { composite: composite, gate: gate, gate_rule: rule, gate_code: code, verdict: verdict, verdict_code: vcode,
-             subscores: s, breakdown: breakdown, pos_count: pos, neg_count: neg, headroom: headroom, watch: watch,
-             notes: notes, flags: { wage_override: wage, divergence: div, vol_confirmed: vol, unanimous: unan,
-             perm_delta: permDelta, perm_multiplier: permMult, kink_tolerance: kinkTol, kink_state: pm.state,
-             level_tolerance: levelTol, divergence_state: divState } };
+    const unan = pos >= 5 || neg >= 5;
+    let gate, rule;
+    if (wage) { gate = 22; rule = "Wage Override (±22)"; }
+    else if (div) { gate = 32; rule = "LFS Divergence Filter (±32)"; }
+    else if (vol || unan) { gate = 20; rule = "Confirmed Breadth/Volume (±20)"; }
+    else { gate = 25; rule = "Standard Baseline Gate (±25)"; }
+    let verdict, vcode, summary;
+    if (composite >= gate) {
+      verdict = "UPSIDE SPIKE"; vcode = "UPSIDE";
+      summary = `Composite ${v3Sign(composite)} is above the +${gate} gate (${rule}). Lean GBP up once the print confirms.`;
+    } else if (composite <= -gate) {
+      verdict = "DOWNSIDE SPIKE"; vcode = "DOWNSIDE";
+      summary = `Composite ${v3Sign(composite)} is below the -${gate} gate (${rule}). Lean GBP down once the print confirms.`;
+    } else {
+      verdict = "NO TRADE"; vcode = "NO_TRADE";
+      summary = `Composite ${v3Sign(composite)} is inside the ±${gate} gate (${rule}). No pre-news edge: stand aside and let the print decide.`;
+    }
+    return { composite: composite, gate: gate, gate_rule: rule, verdict: verdict, verdict_code: vcode, summary: summary,
+             pos_count: pos, neg_count: neg,
+             breakdown: V3_ORDER.map(k => ({ label: V3_LABEL[k], score: s[k], weight: V3_W[k], contribution: s[k] * V3_W[k] })) };
   }
 
   function v3ReadInputs() {
     const out = {};
     MODS.GBP_JOBS_V3.fields.forEach(f => {
       const el = document.getElementById("gbpj3_" + f[0]);
-      const v = el ? Number(el.value) : NaN;
-      out[f[0]] = (isFinite(v) && el && String(el.value).trim() !== "") ? v : V3_DEFAULTS[f[0]];
+      const raw = el ? String(el.value).trim() : "";
+      const v = Number(raw);
+      out[f[0]] = (raw !== "" && isFinite(v)) ? v : V3_DEFAULTS[f[0]];
     });
     return out;
   }
 
-  function v3Pos(v) { return Math.max(0, Math.min(100, (v + 100) / 2)); }
-
   function v3GaugeHtml(composite, gate) {
-    const bandL = v3Pos(-gate), bandW = v3Pos(gate) - bandL;
-    const np = v3Pos(Math.max(-100, Math.min(100, composite)));
-    const lbl = (v, t) => `<span style="left:${v3Pos(v)}%;">${t}</span>`;
+    const pos = v => Math.max(0, Math.min(100, (v + 100) / 2));
+    const lbl = (v, t) => `<span style="left:${pos(v)}%;">${t}</span>`;
     return `<div class="v3-track"></div>
-      <div class="v3-band" style="left:${bandL}%; width:${bandW}%;"></div>
-      <div class="v3-needle" style="left:${np}%;"><span>${composite >= 0 ? "+" : ""}${composite.toFixed(2)}</span></div>
+      <div class="v3-band" style="left:${pos(-gate)}%; width:${pos(gate) - pos(-gate)}%;"></div>
+      <div class="v3-needle" style="left:${pos(composite)}%;"><span>${v3Sign(composite)}</span></div>
       <div class="v3-scale">${lbl(-100, "−100")}${lbl(-gate, "−" + gate)}${lbl(0, "0")}${lbl(gate, "+" + gate)}${lbl(100, "+100")}</div>`;
   }
 
-  function v3MiniBar(sc) {
-    return `<div class="mini-bar"><i class="${sc >= 0 ? "pos" : "neg"}" style="width:${Math.min(50, Math.abs(sc) / 2)}%"></i></div>`;
-  }
-
-  function v3BreakdownHtml(res) {
-    const rows = res.breakdown.map(b => {
-      const cls = b.score > 0 ? "bull" : b.score < 0 ? "bear" : "neut";
-      return `<tr>
-        <td>${esc(b.label)}</td>
-        <td class="num ${cls}">${b.score >= 0 ? "+" : ""}${b.score.toFixed(1)}</td>
-        <td>${v3MiniBar(b.score)}</td>
-        <td class="num">${Math.round(b.weight * 100)}%</td>
-        <td class="num ${cls}">${b.contribution >= 0 ? "+" : ""}${b.contribution.toFixed(2)}</td>
-      </tr>`;
-    }).join("");
-    const cls = res.composite > 0 ? "bull" : res.composite < 0 ? "bear" : "neut";
-    return `<div class="m2-scroll"><table class="v3-table">
-      <thead><tr><th>Indicator</th><th class="num">Normalised (−100…+100)</th><th></th><th class="num">Weight</th><th class="num">Contribution</th></tr></thead>
-      <tbody>${rows}
-      <tr><td><strong>Composite</strong></td><td class="num">—</td><td></td><td class="num">100%</td>
-      <td class="num ${cls}"><strong>${res.composite >= 0 ? "+" : ""}${res.composite.toFixed(2)}</strong></td></tr>
-      <tr><td colspan="5" style="border-bottom:none; color:var(--muted); font-size:0.75rem;">
-        Gate in force: <strong>${esc(res.gate_rule)}</strong> · breadth ${res.pos_count} positive / ${res.neg_count} negative ·
-        ${res.headroom >= 0 ? "inside the gate by " + res.headroom.toFixed(2) : "breach by " + Math.abs(res.headroom).toFixed(2)}</td></tr>
-      </tbody></table></div>`;
-  }
-
   function v3Paint(res) {
-    if (!res) return;
     const set = (id, html) => { const el = document.getElementById(id); if (el) el.innerHTML = html; };
-    const vCls = res.verdict_code === "UPSIDE" ? "badge-up" : res.verdict_code === "DOWNSIDE" ? "badge-down" : "badge-flat";
-    set("gbpj3Comp", `<div class="k">Composite score</div><div class="v" style="color:${res.composite > 0 ? "var(--green)" : res.composite < 0 ? "var(--red)" : "var(--amber)"}">${res.composite >= 0 ? "+" : ""}${res.composite.toFixed(2)}</div><div class="s">${res.headroom >= 0 ? res.headroom.toFixed(2) + " inside the gate" : "past the gate by " + Math.abs(res.headroom).toFixed(2)}</div>`);
-    set("gbpj3Gate", `<div class="k">Active gate</div><div class="v">±${res.gate}</div><div class="s">${res.gate_code.replace("_", " ").toLowerCase()}</div>`);
-    const shortRule = { WAGE_OVERRIDE: "Wage Override", DIVERGENCE: "LFS Divergence Filter", BREADTH: "Confirmed Breadth", BASELINE: "Standard Baseline" }[res.gate_code] || res.gate_rule;
-    set("gbpj3Rule", `<div class="k">Triggered rule</div><div class="v" style="font-size:1.05rem; line-height:1.35;">${esc(shortRule)}</div><div class="s">±${res.gate} · breadth ${res.pos_count}+ / ${res.neg_count}−</div>`);
-    set("gbpj3Verdict", `<div class="k">Pre-news verdict</div><div class="v"><span class="v3-badge ${vCls}">${esc(res.verdict)}</span></div><div class="s">${res.watch ? `<span class="untested">WATCH — ${res.headroom.toFixed(1)} from gate</span>` : "gate is the only trigger"}</div>`);
+    const cls = res.verdict_code === "UPSIDE" ? "bull" : res.verdict_code === "DOWNSIDE" ? "bear" : "neut";
+    const badge = document.getElementById("gbpj3Bias");
+    if (badge) { badge.innerText = res.verdict; badge.className = "big-score " + cls; }
+    set("gbpj3Tier", esc(res.gate_rule));
+    set("gbpj3Score", `Composite: ${v3Sign(res.composite)} | Gate: ±${res.gate}`);
+    set("gbpj3Summary", esc(res.summary));
     set("gbpj3Gauge", v3GaugeHtml(res.composite, res.gate));
-    set("gbpj3Body", v3BreakdownHtml(res));
-    set("gbpj3Notes", res.notes.length
-      ? res.notes.map(n => `<div class="m2-banner info" style="margin-bottom:0.5rem;">${esc(n)}</div>`).join("")
-      : `<div class="m2-banner info" style="margin-bottom:0.5rem;">No edge-case flags: the gate in force is the plain rule for this configuration.</div>`);
-    set("gbpj3Parity", esc(V3_STATE.parity));
-    set("gbpj3Tier", esc(res.verdict_code !== "NO_TRADE" ? "SIGNAL IN FORCE" : ""));
+    const rows = res.breakdown.map(b => {
+      const c = b.score > 0 ? "bull" : b.score < 0 ? "bear" : "neut";
+      return `<tr><td>${esc(b.label)}</td><td class="num ${c}">${v3Sign(b.score)}</td><td class="num">${Math.round(b.weight * 100)}%</td><td class="num ${c}">${v3Sign(b.contribution)}</td></tr>`;
+    }).join("");
+    set("gbpj3Body", `<div style="overflow-x:auto;"><table class="v3-table">
+      <thead><tr><th>Indicator</th><th class="num">Score (−100…+100)</th><th class="num">Weight</th><th class="num">Contribution</th></tr></thead>
+      <tbody>${rows}<tr><td><strong>Composite</strong></td><td></td><td class="num">100%</td><td class="num"><strong>${v3Sign(res.composite)}</strong></td></tr></tbody></table></div>`);
+    if (res.pairs) set("gbpj3Pairs", pairRows(res.pairs));
+    v3Module2Banner();
   }
 
   function v3Live() {
     const res = v3Engine(v3ReadInputs());
     V3_STATE.live = res;
     v3Paint(res);
-    mod2Render();
+    clearTimeout(v3Timer);
+    v3Timer = setTimeout(v3Sync, 500);   // the server copy follows once typing pauses
+  }
+
+  async function v3Sync() {
+    const inp = v3ReadInputs();
+    const { ok, data } = await apiPost(MODS.GBP_JOBS_V3.api, { user_email: currentUser ? currentUser.email : "", ...inp });
+    if (!ok) { set_v3_pairs_msg("Could not reach the server: " + errText(data)); return; }
+    V3_STATE.live = data;
+    v3Paint(data);
+  }
+
+  function set_v3_pairs_msg(msg) {
+    const el = document.getElementById("gbpj3Pairs");
+    if (el) el.innerHTML = `<tr><td colspan="4" style="color:var(--muted);">${esc(msg)}</td></tr>`;
   }
 
   function v3Defaults() {
-    MODS.GBP_JOBS_V3.fields.forEach(f => {
-      const el = document.getElementById("gbpj3_" + f[0]);
-      if (el) el.value = V3_DEFAULTS[f[0]];
-    });
+    MODS.GBP_JOBS_V3.fields.forEach(f => { const el = document.getElementById("gbpj3_" + f[0]); if (el) el.value = V3_DEFAULTS[f[0]]; });
     v3Live();
-    v3Sync(false);
   }
 
-  async function v3Sync(force) {
-    const inp = v3ReadInputs();
-    const local = v3Engine(inp);
-    V3_STATE.live = local;
-    const { ok, data } = await apiPost(MODS.GBP_JOBS_V3.api, { user_email: currentUser ? currentUser.email : "", ...inp });
-    if (!ok) {
-      V3_STATE.server = null;
-      V3_STATE.parity = "Server copy not reachable from this session (" + errText(data) + "). Gauge is running on the browser mirror of the same formula.";
-    } else {
-      V3_STATE.server = data;
-      const dC = Math.abs((data.composite || 0) - local.composite);
-      const dG = Math.abs((data.gate || 0) - local.gate);
-      V3_STATE.parity = (dC < 0.005 && dG < 0.005)
-        ? "Server and browser engines agree on this input set (composite and gate identical to the cent)."
-        : "WARNING — server/browser disagreement: composite Δ " + dC.toFixed(3) + ", gate Δ " + dG.toFixed(3) + ". Trust the server and report this.";
-    }
-    v3Paint(V3_STATE.server || local);
-    mod2Render();
+  // ---- Module 2: post-news matrix (placeholder until the backtest data arrives) ----
+  function v3Module2Banner() {
+    const el = document.getElementById("m2Banner");
+    const sig = V3_STATE.live;
+    if (!el || !sig) return;
+    const cls = sig.verdict_code === "UPSIDE" ? "bull" : sig.verdict_code === "DOWNSIDE" ? "bear" : "neut";
+    el.innerHTML = `Pre-news signal from Module 1: <span class="big-score ${cls}" style="font-size:0.95rem;">${esc(sig.verdict)}</span>
+      <span style="font-size:0.82rem; color:var(--muted);"> composite ${v3Sign(sig.composite)} | gate ±${sig.gate}</span>`;
   }
 
-  function v3Pass() {
-    V3_STATE.locked = { res: V3_STATE.live, ts: new Date() };
-    mod2Render();
-    const el = document.getElementById("mod2Card");
-    if (el && el.scrollIntoView) el.scrollIntoView({ behavior: "smooth", block: "start" });
-  }
-
-  function v3Arrow(d) { return d === "UPSIDE" ? "▲" : d === "DOWNSIDE" ? "▼" : "■"; }
-
-  // ---------------------------- MODULE 2 ----------------------------------
-  const M2_GROUPS = [
-    { g: "ur",   label: "Unemployment rate (3M)",            unit: "%", step: 0.1, sign: -1, noise: 0.1, f: 4.4, a: 4.5, w: 0.10 },
-    { g: "ahe",  label: "AWE incl. bonus (3M YoY)",          unit: "%", step: 0.1, sign: 1,  noise: 0.1, f: 4.6, a: 4.8, w: 0.15 },
-    { g: "reg",  label: "AWE regular pay ex-bonus (3M YoY)", unit: "%", step: 0.1, sign: 1,  noise: 0.1, f: 4.9, a: 5.0, w: 0.30 },
-    { g: "priv", label: "Private regular pay (3M YoY)",      unit: "%", step: 0.1, sign: 1,  noise: 0.1, f: 5.0, a: 5.1, w: 0.20 },
-    { g: "emp",  label: "Employment change (3M)",            unit: "K", step: 1,   sign: 1,  noise: 10,  f: 20,  a: 35,  w: 0.15 },
-    { g: "cc",   label: "Claimant count change",             unit: "K", step: 1,   sign: -1, noise: 10,  f: 15,  a: 10,  w: 0.05 },
-    { g: "rev",  label: "Revision to prior payrolls",        unit: "K", step: 1,   sign: 1,  noise: 10,  f: null, a: 0,  w: 0.05, single: true }
-  ];
-
-  const M2_AUDIT = [
-    ["A", "Which numbers move the pound", "Correlation of each surprise with the 15-minute GBP/USD move", "MISSING", "n = 0 / 36"],
-    ["B", "What counts as a real surprise", "Noise width per field: spread + 5 pips in price terms", "MISSING", "n = 0 / 36"],
-    ["C", "Do traps exist", "Headline vs pay divergence, then reclaim of the 06:59 level", "MISSING", "n = 0 / 36"],
-    ["D", "Is the first move reliable", "Continuation of the first 1-minute bar over 15 minutes", "MISSING", "n = 0 / 36"],
-    ["E", "Entry timing", "07:01 close vs 38.2–50% pullback vs 5-minute close, after spreads", "MISSING", "n = 0 / 36"],
-    ["F", "Stops and targets", "8 / 12 / 15 / 20 pip stops, 1R / 1.5R / 1.8R, 15 and 20 minute exits", "MISSING", "n = 0 / 36"],
-    ["G", "Does the pre-news signal help", "Agreement vs contradiction with the v3 verdict", "MISSING", "n = 0 / 36"],
-    ["H", "Pair filters", "GBP/JPY vs falling equities, EUR/GBP on Eurozone news days", "MISSING", "n = 0 / 36"]
-  ];
-
-  const M2_PARAMS = [
-    ["θ base decision threshold", "Gate on the weighted z-score before a trade is allowed", "Q B + F"],
-    ["noise zones (7 fields)", "Denominator of every z-score", "Q B"],
-    ["weights (7 fields)", "Score weights, currently priors, not measured", "Q A"],
-    ["λ NO-TRADE multiplier", "Bigger edge demanded when the pre-news read was NO TRADE", "Q G"],
-    ["μ contradiction rule", "Stand aside vs stricter threshold when the print fights the pre-news signal", "Q G"],
-    ["N, X no-extension window", "Minutes and pips that define failed follow-through", "Q D"],
-    ["Y reclaim distance", "Pips through the 06:59 close that confirm a trap", "Q C"],
-    ["entry trigger", "07:01 close vs pullback vs 5-minute close", "Q E"],
-    ["stop / target / time exit", "Risk block per pair", "Q F"],
-    ["execution filter", "Expected edge must clear spread plus slippage", "spread data"],
-    ["pair filters", "GBP/JPY equities filter, EUR/GBP Eurozone blackout", "Q H"]
-  ];
-
-  const M2_DATA_NOTE = "Workbook delivered: 36 release rows (Dec 2023 – Nov 2026), split 18 in-sample / 18 out-of-sample. Populated: release date and time, unemployment actual and previous, AWE total actual and previous, AWE regular actual and previous. MISSING in every row: consensus forecast, 1-minute FX prices, 07:00–07:05 spreads, private regular pay, claimant count, revisions, equity and Eurozone flags. No surprise can be computed without a forecast and no outcome can be measured without a price, so 0 of the 36 rows are usable.";
-
-  const M2_NEEDED = [
-    "Tick or 1-minute bid/ask export for GBP/USD, GBP/JPY and EUR/GBP, 06:55–08:00 UK time, on the 36 release dates (Dukascopy, HistData or a broker export).",
-    "Calendar CSV with Actual, Forecast and Revised Previous for unemployment, AWE total, AWE regular, employment change and claimant count (ForexFactory, Investing.com or Bloomberg).",
-    "07:00–07:05 spreads per pair, plus same-day flags for BoE decisions, UK CPI and Eurozone releases."
-  ];
-
-  function m2Signal() { return V3_STATE.locked ? V3_STATE.locked.res : V3_STATE.live; }
-
-  function m2ContextHtml() {
-    const sig = m2Signal();
-    if (!sig) return "";
-    const locked = V3_STATE.locked;
-    const cls = sig.verdict_code === "UPSIDE" ? "badge-up" : sig.verdict_code === "DOWNSIDE" ? "badge-down" : "badge-flat";
-    return `<div class="m2-banner ${sig.verdict_code === "NO_TRADE" ? "info" : "ok"}">
-      <strong>Pre-news read: ${v3Arrow(sig.verdict_code)} ${esc(sig.verdict)}</strong> — composite ${sig.composite >= 0 ? "+" : ""}${sig.composite.toFixed(2)}
-      against a ±${sig.gate} gate (${esc(sig.gate_rule)}).
-      ${locked ? "Committed " + locked.ts.toLocaleTimeString() + " and frozen for this release." : "Following Module 1 live — press Pass signal to freeze it for the release."}
-      ${sig.verdict_code === "NO_TRADE" ? " Because the pre-news read is NO TRADE, the post-news decoder must demand a larger edge before a ticket is issued." : ""}
-      <span class="v3-badge ${cls}" style="margin-left:0.4rem;">${esc(sig.verdict_code.replace("_", " "))}</span></div>`;
-  }
-
-  function m2InputsHtml(vals) {
-    const rows = M2_GROUPS.map(gr => {
-      if (gr.single) {
-        return `<div style="grid-column: span 2; margin-bottom:0.55rem;">
-          <label>${esc(gr.label)} (${gr.unit}) — print only</label>
-          <input type="number" id="m2f_${gr.g}_a" step="${gr.step}" placeholder="actual revision" value="${gr.a}" /></div>`;
-      }
-      return `<div style="margin-bottom:0.55rem;">
-        <label>${esc(gr.label)} (${gr.unit})</label>
-        <div style="display:grid; grid-template-columns:1fr 1fr; gap:0.4rem;">
-          <input type="number" id="m2f_${gr.g}_f" step="${gr.step}" placeholder="forecast" value="${gr.f}" />
-          <input type="number" id="m2f_${gr.g}_a" step="${gr.step}" placeholder="actual" value="${gr.a}" />
-        </div></div>`;
-    }).join("");
-    return `<p style="font-size:0.75rem; color:var(--muted); margin-bottom:0.6rem;">Left box = forecast, right box = actual. Sign conventions are applied automatically: unemployment and claimant count are inverted, earnings and employment are not.</p>
-      <div class="m2-grid">${rows}</div>`;
-  }
-
-  function m2DryRun() {
-    const out = document.getElementById("m2DryOut");
-    if (!out) return;
-    const rows = [];
-    let sum = 0, wsum = 0;
-    M2_GROUPS.forEach(gr => {
-      const aEl = document.getElementById("m2f_" + gr.g + "_a");
-      if (!aEl) return;
-      const a = Number(aEl.value);
-      if (String(aEl.value).trim() === "" || !isFinite(a)) return;
-      let f = 0;
-      if (!gr.single) {
-        const fEl = document.getElementById("m2f_" + gr.g + "_f");
-        f = Number(fEl ? fEl.value : 0);
-        if (!fEl || String(fEl.value).trim() === "" || !isFinite(f)) return;
-      }
-      const surprise = gr.sign * (a - f);
-      const z = Math.max(-3, Math.min(3, surprise / gr.noise));
-      sum += z * gr.w; wsum += gr.w;
-      rows.push({ label: gr.label, f: gr.single ? null : f, a: a, surprise: surprise, noise: gr.noise, z: z, w: gr.w, wc: z * gr.w });
-    });
-    if (!rows.length) { out.innerHTML = `<div class="m2-banner block">Enter at least one forecast and actual pair.</div>`; return; }
-    const score = wsum > 0 ? sum / wsum : 0;
-    const body = rows.map(r => {
-      const cls = r.z > 0 ? "bull" : r.z < 0 ? "bear" : "neut";
-      return `<tr><td>${esc(r.label)}</td>
-        <td class="num">${r.f === null ? "—" : r.f}</td><td class="num">${r.a}</td>
-        <td class="num ${cls}">${r.surprise >= 0 ? "+" : ""}${r.surprise.toFixed(1)}</td>
-        <td class="num" style="color:var(--muted)">±${r.noise}</td>
-        <td class="num ${cls}">${r.z >= 0 ? "+" : ""}${r.z.toFixed(2)}</td>
-        <td class="num">${Math.round(r.w * 100)}%</td>
-        <td class="num ${cls}">${r.wc >= 0 ? "+" : ""}${r.wc.toFixed(3)}</td></tr>`;
-    }).join("");
-    const dir = score > 0.02 ? "BULLISH GBP" : score < -0.02 ? "BEARISH GBP" : "NEUTRAL";
-    out.innerHTML = `<div class="m2-banner info"><strong>Structural dry-run only.</strong> Signed surprises and z-scores below use placeholder noise zones (±0.1pp for rates, ±10K for levels) and prior weights.
-      Direction preview: <strong>${dir}</strong> at ${score >= 0 ? "+" : ""}${score.toFixed(2)} z-units. No ticket is issued from this table.</div>
-      <div class="m2-scroll"><table class="v3-table">
-        <thead><tr><th>Field</th><th class="num">Fcst</th><th class="num">Actual</th><th class="num">Signed surprise</th><th class="num">Noise</th><th class="num">z</th><th class="num">Weight</th><th class="num">Weighted</th></tr></thead>
-        <tbody>${body}</tbody></table></div>`;
-  }
-
-  function m2RenderBody() {
-    const host = document.getElementById("mod2Body");
-    if (!host) return;
-    const vals = {};
-    document.querySelectorAll("[id^='m2f_']").forEach(el => { vals[el.id] = el.value; });
-    const sig = m2Signal();
-    if (!V3_STATE.matrix) {
-      host.innerHTML = `<div class="m2-empty">
-        <div style="font-size:1.6rem; margin-bottom:0.4rem;">🗂️</div>
-        <p><strong>Matrix not loaded.</strong> Module 2 reads the Module 1 signal automatically: composite, gate and verdict.
-        Loading the matrix opens the ONS print fields and the rule slot for this release.</p>
-        <button class="btn" onclick="V3_STATE.matrix = true; mod2Render();">Load Post-News Matrix</button>
-        <p style="margin-top:0.75rem; font-size:0.75rem;">${sig ? "Signal on the wire: " + esc(sig.verdict) + " (" + (sig.composite >= 0 ? "+" : "") + sig.composite.toFixed(2) + " vs ±" + sig.gate + ")." : "No pre-news signal yet — set the Module 1 inputs first."}</p>
-      </div>`;
-      return;
-    }
-    host.innerHTML = `
-      ${m2ContextHtml()}
-      <div class="m2-banner block"><strong>Decoder v2 is not armed.</strong> None of the 11 parameters below has a measured value:
-        the research workbook delivered 0 of 36 usable rows. The fields and the rule slots are live so you can see the shape of the
-        decision, but the trade ticket stays withheld until the FX and consensus data lands.</div>
-      <div class="m2-grid" style="grid-template-columns:1fr;">
-        ${m2InputsHtml(vals)}
-      </div>
-      <div class="v3-inline-actions">
-        <button class="btn-outline" onclick="m2DryRun()">Run structural dry-run</button>
-        <button class="btn-outline" onclick="V3_STATE.dryRan = false; document.getElementById('m2DryOut').innerHTML = '';">Clear dry-run</button>
-        <button class="btn-outline" onclick="v3Pass()">Re-lock current signal</button>
-      </div>
-      <div id="m2DryOut" style="margin-top:0.9rem;"></div>
-
-      <div class="m2-sec">
-        <h3>Trade ticket — withheld</h3>
-        <div class="m2-ticket">
-          <h4>No ticket will be issued from this release</h4>
-          <p>Entry, stop, target, size and pair filters are all functions of parameters that are MISSING. Issuing a ticket here would be a guess dressed as a plan.</p>
-        </div>
-      </div>
-
-      <div class="m2-sec">
-        <h3>Parameter slots — what fills each one</h3>
-        <div class="m2-scroll"><table class="v3-table">
-          <thead><tr><th>Parameter</th><th>What it does</th><th>Set by</th><th>Status</th></tr></thead>
-          <tbody>${M2_PARAMS.map(p => `<tr><td>${esc(p[0])}</td><td style="color:var(--muted)">${esc(p[1])}</td><td>${esc(p[2])}</td><td><span class="missing">MISSING</span></td></tr>`).join("")}</tbody>
-        </table></div>
-      </div>
-
-      <div class="m2-sec">
-        <h3>Research audit — backtest answers received</h3>
-        <div class="m2-scroll"><table class="v3-table">
-          <thead><tr><th>Q</th><th>Question</th><th>Test required</th><th>Status</th><th>Sample</th></tr></thead>
-          <tbody>${M2_AUDIT.map(a => `<tr><td>${esc(a[0])}</td><td>${esc(a[1])}</td><td style="color:var(--muted)">${esc(a[2])}</td>
-            <td><span class="missing">${esc(a[3])}</span></td><td class="num">${esc(a[4])}</td></tr>`).join("")}</tbody>
-        </table></div>
-        <div class="m2-banner info" style="margin-top:0.75rem;">${esc(M2_DATA_NOTE)}</div>
-        <p style="font-size:0.78rem; color:var(--muted); margin-bottom:0.35rem;"><strong style="color:var(--gold-bright);">Two files turn this module on:</strong></p>
-        <ul style="font-size:0.78rem; color:var(--muted); margin-left:1.1rem;">
-          ${M2_NEEDED.map(n => `<li style="margin-bottom:0.3rem;">${esc(n)}</li>`).join("")}
-        </ul>
-      </div>`;
-    document.querySelectorAll("[id^='m2f_']").forEach(el => { if (vals[el.id] !== undefined) el.value = vals[el.id]; });
-    if (V3_STATE.dryRan) m2DryRun();
-  }
-
-  function mod2Render() {
-    m2RenderBody();
-    const badge = document.getElementById("mod2Badge");
-    if (badge) {
-      const sig = m2Signal();
-      if (!V3_STATE.matrix) { badge.className = "pill neut"; badge.innerText = "EMPTY"; }
-      else if (V3_STATE.locked) { badge.className = "pill live"; badge.innerText = "SIGNAL LOCKED"; }
-      else if (sig) { badge.className = "pill up"; badge.innerText = "READING MODULE 1 LIVE"; }
-      else { badge.className = "pill neut"; badge.innerText = "NO SIGNAL"; }
-    }
+  function m2Load() {
+    V3_STATE.matrix = true;
+    document.getElementById("mod2Body").innerHTML = `
+      <div class="verdict-box" id="m2Banner" style="margin-bottom:0.9rem;"></div>
+      ${decoderFormHtml("GBP_JOBS", "dec_gbpjobs", null)}
+      <p style="font-size:0.75rem; color:var(--muted); margin-top:0.7rem;">⚠️ Not calibrated yet: these are the installed decoder rules, not tested ones. The decoder will use the Module 1 signal above once the backtest data is in.</p>`;
+    v3Module2Banner();
   }
 
   function buildJobsV3View() {
-    const inputs = MODS.GBP_JOBS_V3.fields.map(f =>
+    const m = MODS.GBP_JOBS_V3;
+    const fields = m.fields.map(f =>
       `<div><label>${esc(f[1])}</label><input type="number" id="gbpj3_${f[0]}" value="${f[2]}" step="${f[3]}" oninput="v3Live()" /></div>`).join("");
     return `<div id="view${tabIdFor("GBP_JOBS_V3")}" class="grid hidden">
       <div class="card desk-only">
-        <h2><span>MODULE 1 — Pre-News v3 Spike Predictor</span><span class="v3-tier">🇬🇧 GBP · spec-locked v3</span></h2>
-        <p class="v3-sub">Six leading proxies, weights fixed at 20 / 15 / 25 / 20 / 12 / 8. Every field recalculates on keystroke. Defaults reproduce the reference case: composite +22.22 against a ±32 divergence gate, verdict NO TRADE. This tab replaces the V2 model; the two tolerance controls below are the only departures from the raw spec.</p>
-        <div class="form-grid">${inputs}</div>
-        <div class="v3-inline-actions">
-          <button class="btn-outline" onclick="v3Defaults()">Reset to test defaults</button>
-          <button class="btn-outline" onclick="v3Sync(true)">Re-check against server</button>
-        </div>
-        <p id="gbpj3Parity" class="v3-parity"></p>
-        <details class="v3-notes">
-          <summary>Tolerance bands, and how v3 differs from the retired V2</summary>
-          <ul>
-            <li><strong>Kink band (±0.5):</strong> the raw spec steps the placements multiplier 5x → 10x at |Δ| = 3.0, worth about 3.8 composite points on a 0.01 input move. Inside the band the multiplier ramps linearly, so the score is continuous. Set the width to 0 to restore the exact step.</li>
-            <li><strong>Boundary band (±0.5):</strong> the divergence test compares PAYE with placements' side of 50. Inside the band the side is unresolved, so the split is never read as agreement and the wide ±32 gate holds. Set the width to 0 to restore the exact test.</li>
-            <li>Both bands leave the calibrated regimes untouched: 5x still applies below |Δ| = 2.5, 10x above 3.5, and the divergence test is unchanged outside 49.5–50.5.</li>
-            <li>Retired V2 differences: V2 squashed each proxy to ±1 before weighting, read placements against last month rather than the 50 level, and ran two gate rules instead of four.</li>
-          </ul>
-        </details>
+        <h2><span>1. ${esc(m.heading)}</span><span style="font-size:0.75rem; color:var(--muted);">🇬🇧 GBP v3</span></h2>
+        <div class="form-grid">${fields}</div>
+        <p style="font-size:0.8rem; color:var(--muted); margin-top:0.75rem;">The result updates as you type. Gate rules apply in this order: Wage Override ±22, LFS Divergence ±32, Confirmed Breadth/Volume ±20, otherwise ±25.</p>
+        <button class="btn-outline" style="width:100%; margin-top:0.85rem;" onclick="v3Defaults()">Reset to test values</button>
       </div>
       <div>
         <div class="card desk-only" id="gbpj3DeskCard">
-          <h2><span>MODULE 1 — Composite, Gate &amp; Verdict</span><span id="gbpj3Tier" class="v3-tier"></span></h2>
-          <div class="v3-kpi">
-            <div class="v3-tile" id="gbpj3Comp"></div>
-            <div class="v3-tile" id="gbpj3Gate"></div>
-            <div class="v3-tile" id="gbpj3Rule"></div>
-            <div class="v3-tile" id="gbpj3Verdict"></div>
+          <h2><span>2. ${esc(m.title)} — FX Spike Matrix</span><span id="gbpj3Tier" style="font-size:0.75rem; color:var(--gold);"></span></h2>
+          <div class="verdict-box">
+            <div style="display:flex; justify-content:space-between; align-items:center; flex-wrap:wrap; gap:0.4rem; margin-bottom:0.4rem;">
+              <span id="gbpj3Bias" class="big-score neut">READY</span>
+              <span id="gbpj3Score" style="font-weight:700;"></span>
+            </div>
+            <p id="gbpj3Summary" style="font-size:0.88rem; color:#d1d5db;"></p>
           </div>
           <div class="v3-gauge" id="gbpj3Gauge"></div>
-          <div id="gbpj3Notes"></div>
           <div id="gbpj3Body"></div>
-          <button class="btn" style="width:100%; margin-top:0.9rem;" onclick="v3Pass()">Pass signal to Module 2 →</button>
+          <table style="margin-top:1rem;">
+            <thead><tr><th>Pair / Asset</th><th>Direction</th><th>Est. 15m Range</th><th>Execution Note</th></tr></thead>
+            <tbody id="gbpj3Pairs"></tbody>
+          </table>
         </div>
-        <div class="card desk-only m2-card" id="mod2Card">
-          <h2><span>MODULE 2 — Post-News Trader Execution Matrix</span><span id="mod2Badge" class="pill neut">EMPTY</span></h2>
-          <div id="mod2Body"></div>
-        </div>
-        <div class="card desk-only" id="gbpj3ScheduleHost"></div>
-        <div class="card">
-          <h2><span>⚡ Post-Release Action Decoder</span><span class="v3-tier">installed · uncalibrated</span></h2>
-          <p style="font-size:0.8rem; color:var(--muted); margin-bottom:0.85rem;">The model behind this decoder is retired; the decoder itself is the one already in service on release days.
-          It reads unemployment and headline earnings only, counts a surprise at a fixed 0.1 and returns one of five states with no stop, target or size.
-          Module 2 above replaces it once the calibration data lands.</p>
-          ${decoderFormHtml("GBP_JOBS", "dec_gbpjobs", null)}
+        <div class="card desk-only" id="mod2Card">
+          <h2><span>3. Module 2 — Post-News Matrix</span><span id="mod2Badge" class="pill up">NOT CALIBRATED</span></h2>
+          <div id="mod2Body">
+            <p style="font-size:0.85rem; color:var(--muted); margin-bottom:0.8rem;">Reads the Module 1 signal automatically and opens the post-release decoder for the ONS print.</p>
+            <button class="btn" style="width:100%;" onclick="m2Load()">Load Post-News Matrix</button>
+          </div>
         </div>
       </div>
     </div>`;
   }
+
 
   function genericPayload(key) {
     const m = MODS[key];
@@ -5242,7 +4814,7 @@ def index():
         loadedTab[k] = true;
         if (k === "USD_PPI") { ppiLoaded = true; calcPPI(); }
         else if (k === "USD_FOMC") { fomcLoaded = true; calcFOMC(); }
-        else if (k === "GBP_JOBS_V3") { v3Sync(false); }
+        else if (k === "GBP_JOBS_V3") { v3Live(); }
         else if (MODS[k].fields) { calcGeneric(k); }
       }
     });
@@ -6095,6 +5667,305 @@ def index():
     if (ok) loadPayAdmin();
   }
 
+
+  // ==========================================================================
+  // UK Jobs price study: how GBP pairs behaved around the ONS release (MT5 1-minute exports).
+  // Runs entirely in this browser tab: the files are read here and never uploaded.
+  // Price behaviour only: with no forecasts it cannot test the trap rule.
+  // ==========================================================================
+  const STUDY_DATES = ["2023-12-12","2024-01-16","2024-02-13","2024-03-12","2024-04-16","2024-05-14","2024-06-11","2024-07-18","2024-08-13","2024-09-10","2024-10-15","2024-11-12","2024-12-17","2025-01-21","2025-02-18","2025-03-20","2025-04-15","2025-05-13","2025-06-10","2025-07-17","2025-08-12","2025-09-16","2025-10-14","2025-11-11","2025-12-16","2026-01-20","2026-02-17","2026-03-17","2026-04-21","2026-05-19","2026-06-16","2026-07-16","2026-08-18","2026-09-15","2026-10-20","2026-11-17"];
+  const STUDY_PIP = { GBPUSD: 0.0001, GBPJPY: 0.01, EURGBP: 0.0001 };
+  const STUDY_STOPS = [8, 12, 15, 20];
+  const STUDY_R = [1, 1.5, 1.8];
+  const STUDY_EXITS = [15, 20];
+  const STUDY_ENTRIES = [["E1", "1 min after release"], ["E2", "38.2% pullback"], ["E3", "5 min after release"]];
+  const STUDY_COSTS = [1, 2, 3];
+  const NL = String.fromCharCode(10);
+  const TAB = String.fromCharCode(9);
+  let studyLast = null;
+
+  // ---- parsing (works on text chunks, so large files never sit in memory as one string) ----
+  function studyNewParser(dateSet, R) {
+    return { dateSet: dateSet, lo: R - 40, hi: R + 40, left: "", idx: null, delim: TAB, days: {}, rows: 0, kept: 0 };
+  }
+
+  function studyFeed(p, text, final) {
+    const lines = (p.left + text).split(NL);
+    p.left = final ? "" : lines.pop();
+    for (let i = 0; i < lines.length; i++) studyLine(p, lines[i]);
+    if (final && p.left) studyLine(p, p.left);
+  }
+
+  function studyLine(p, raw) {
+    const line = raw.trim();
+    if (!line) return;
+    if (!p.idx) {
+      if (line.toLowerCase().indexOf("<date>") === 0 || line.toLowerCase().indexOf("date") === 0) {
+        p.delim = line.indexOf(TAB) >= 0 ? TAB : (line.indexOf(";") >= 0 ? ";" : ",");
+        const names = line.split(p.delim).map(c => c.trim().toLowerCase().split("<").join("").split(">").join(""));
+        const find = n => names.indexOf(n);
+        p.idx = { date: find("date"), time: find("time"), open: find("open"), high: find("high"), low: find("low"),
+                  close: find("close"), tv: find("tickvol") >= 0 ? find("tickvol") : find("vol") };
+        return;
+      }
+      p.idx = { date: 0, time: 1, open: 2, high: 3, low: 4, close: 5, tv: 6 };
+    }
+    p.rows++;
+    const c = line.split(p.delim);
+    const d = (c[p.idx.date] || "").trim().split(".").join("-");
+    if (!p.dateSet.has(d)) return;
+    const t = (c[p.idx.time] || "").split(":");
+    const m = Number(t[0]) * 60 + Number(t[1]);
+    if (!(m >= p.lo && m <= p.hi)) return;
+    const bar = [Number(c[p.idx.open]), Number(c[p.idx.high]), Number(c[p.idx.low]), Number(c[p.idx.close]), Number(c[p.idx.tv]) || 0];
+    if (bar.slice(0, 4).some(v => !isFinite(v))) return;
+    (p.days[d] = p.days[d] || {})[m] = bar;
+    p.kept++;
+  }
+
+  // ---- small helpers ----
+  const sMedian = a => { if (!a.length) return NaN; const s = a.slice().sort((x, y) => x - y); const h = s.length >> 1; return s.length % 2 ? s[h] : (s[h - 1] + s[h]) / 2; };
+  const sQuant = (a, q) => { if (!a.length) return NaN; const s = a.slice().sort((x, y) => x - y); const pos = (s.length - 1) * q; const lo = Math.floor(pos); return s[lo] + (s[Math.min(lo + 1, s.length - 1)] - s[lo]) * (pos - lo); };
+  const sMean = a => a.length ? a.reduce((x, y) => x + y, 0) / a.length : NaN;
+  const fx = (v, n) => isFinite(v) ? Number(v).toFixed(n === undefined ? 1 : n) : "—";
+
+  // ---- what happened around one release (all lookups by timestamp, so a missing minute cannot shift anything) ----
+  function studyReaction(day, R, pip) {
+    const b0 = day[R - 1], f = day[R];
+    if (!b0 || !f) return null;
+    const ref = b0[3];                               // price at the release (close of the minute before)
+    const m1 = f[3] - ref;                            // move through the first minute
+    const dir = m1 > 0 ? 1 : m1 < 0 ? -1 : 0;
+    let hi = -Infinity, lo = Infinity, last = null, recovered = false;
+    for (let k = 0; k < 15; k++) {
+      const b = day[R + k];
+      if (!b) continue;
+      hi = Math.max(hi, b[1]); lo = Math.min(lo, b[2]); last = b[3];
+      if (k > 0 && dir > 0 && b[2] <= ref) recovered = true;
+      if (k > 0 && dir < 0 && b[1] >= ref) recovered = true;
+    }
+    const net15 = (last - ref) / pip;                 // price 15 minutes after the release
+    const pre = [];
+    for (let m = R - 30; m < R; m++) if (day[m]) pre.push(day[m][4]);
+    const base = sMedian(pre);
+    return { ref: ref, dir: dir, firstMove: m1 / pip, range15: (hi - lo) / pip, net15: net15,
+             continued: dir !== 0 && Math.sign(net15) === dir, recovered: dir !== 0 && recovered,
+             volRatio: base > 0 ? f[4] / base : NaN, day: day, first: f };
+  }
+
+  function studyCloseAt(day, lastMin, from) {          // latest available bar close at or before lastMin
+    for (let m = lastMin; m >= from; m--) if (day[m]) return day[m][3];
+    return null;
+  }
+
+  function studyEntry(kind, day, R, r) {
+    if (kind === "E1") { const b = day[R + 1]; return b ? { px: b[0], start: R + 1 } : null; }
+    if (kind === "E3") { const b = day[R + 5]; return b ? { px: b[0], start: R + 5 } : null; }
+    const rng = r.first[1] - r.first[2];
+    const px = r.dir > 0 ? r.first[1] - 0.382 * rng : r.first[2] + 0.382 * rng;
+    for (let m = R + 1; m <= R + 5; m++) {
+      const b = day[m];
+      if (b && ((r.dir > 0 && b[2] <= px) || (r.dir < 0 && b[1] >= px))) return { px: px, start: m };
+    }
+    return null;
+  }
+
+  // stop is checked before target inside a bar (the cautious choice). The time exit is the close of the
+  // last bar before R + exitMin, i.e. the price exactly exitMin minutes after the release.
+  function studySimulate(day, R, dir, entry, stop, target, exitMin) {
+    const lastBar = R + exitMin - 1;
+    for (let m = entry.start; m <= lastBar; m++) {
+      const b = day[m];
+      if (!b) continue;
+      const adverse = dir > 0 ? entry.px - b[2] : b[1] - entry.px;
+      const favour = dir > 0 ? b[1] - entry.px : entry.px - b[2];
+      if (adverse >= stop) return -stop;
+      if (favour >= target) return target;
+    }
+    const c = studyCloseAt(day, lastBar, entry.start);
+    return c === null ? 0 : (c - entry.px) * dir;
+  }
+
+  function studyGrid(rows, pip, scale, minMove, cost, subset) {
+    const out = {};
+    STUDY_STOPS.forEach(sg => STUDY_R.forEach(tr => STUDY_EXITS.forEach(ex => STUDY_ENTRIES.forEach(en => {
+      const stopPips = sg * scale, rs = [];
+      rows.forEach(r => {
+        if (subset && !subset.has(r.date)) return;
+        if (r.dir === 0 || Math.abs(r.firstMove) < minMove) return;
+        const e = studyEntry(en[0], r.day, r.R, r);
+        if (!e) return;
+        const pnl = studySimulate(r.day, r.R, r.dir, e, stopPips * pip, stopPips * tr * pip, ex);
+        rs.push((pnl / pip - cost) / stopPips);
+      });
+      out[en[0] + "|" + sg + "|" + tr + "|" + ex] = { entry: en[0], stop: stopPips, tr: tr, ex: ex, n: rs.length,
+        win: rs.length ? rs.filter(v => v > 0).length / rs.length * 100 : NaN, avgR: sMean(rs) };
+    }))));
+    return out;
+  }
+
+  function studyAnalyse(parsed, dates, R, opts) {
+    const sorted = dates.slice().sort();
+    const res = { pairs: {}, timing: [], dates: sorted, disc: [], hold: [] };
+    const pairs = Object.keys(parsed);
+    const rows = {};
+    pairs.forEach(p => {
+      rows[p] = [];
+      sorted.forEach(d => {
+        const day = parsed[p].days[d];
+        const r = day ? studyReaction(day, R, STUDY_PIP[p]) : null;
+        if (r) { r.date = d; r.R = R; rows[p].push(r); }
+      });
+    });
+    const base = rows.GBPUSD || [];
+    const have = base.map(r => r.date);
+    const half = Math.floor(have.length / 2);
+    const disc = new Set(have.slice(0, half)), hold = new Set(have.slice(half));
+    res.disc = have.slice(0, half); res.hold = have.slice(half);
+    const baseRange = sMedian(base.map(r => r.range15));
+    sorted.forEach(d => {
+      const r = base.find(x => x.date === d);
+      res.timing.push({ date: d, weekday: ["Sun", "Mon", "Tue", "Wed", "Thu", "Fri", "Sat"][new Date(d + "T00:00:00Z").getUTCDay()],
+                        found: !!r, ratio: r ? r.volRatio : NaN, move: r ? r.firstMove : NaN });
+    });
+    pairs.forEach(p => {
+      const pip = STUDY_PIP[p], rs = rows[p];
+      const scale = baseRange > 0 ? sMedian(rs.map(r => r.range15)) / baseRange : 1;
+      const dd = rs.filter(r => r.dir !== 0);
+      const part = set => dd.filter(r => !set || set.has(r.date));
+      const cont = set => { const a = part(set); return { n: a.length, c: a.filter(r => r.continued).length, rec: a.filter(r => r.recovered).length }; };
+      const dis = studyGrid(rs, pip, scale, opts.minMove * scale, opts.cost * scale, disc);
+      const hol = studyGrid(rs, pip, scale, opts.minMove * scale, opts.cost * scale, hold);
+      const merged = Object.keys(dis).filter(k => dis[k].n >= 5 && hol[k].n >= 5).map(k => ({ k: k, d: dis[k], h: hol[k] }));
+      const sens = STUDY_COSTS.map(c => {
+        const h2 = studyGrid(rs, pip, scale, opts.minMove * scale, c * scale, hold);
+        const v = Object.keys(h2).filter(k => h2[k].n >= 5).map(k => h2[k].avgR);
+        return { cost: c * scale, share: v.length ? v.filter(x => x > 0).length / v.length * 100 : NaN, med: sMedian(v), n: v.length };
+      });
+      const byEntry = STUDY_ENTRIES.map(en => ({ entry: en[0], name: en[1],
+        disc: sMean(merged.filter(m => m.d.entry === en[0]).map(m => m.d.avgR)), hold: sMean(merged.filter(m => m.d.entry === en[0]).map(m => m.h.avgR)) }));
+      res.pairs[p] = {
+        scale: scale, n: rs.length,
+        move: { first: rs.map(r => Math.abs(r.firstMove)), range: rs.map(r => r.range15) },
+        cont: { all: cont(null), disc: cont(disc), hold: cont(hold) },
+        top: merged.sort((a, b) => b.d.avgR - a.d.avgR).slice(0, 5),
+        combos: merged.length, posHold: merged.length ? merged.filter(m => m.h.avgR > 0).length / merged.length * 100 : NaN,
+        medHold: sMedian(merged.map(m => m.h.avgR)), sens: sens, byEntry: byEntry, rows: rs
+      };
+    });
+    return res;
+  }
+
+  // ---- screen ----
+  function studyCardHtml() {
+    const fileIn = (p, req) => `<div><label>${p} 1-minute export (.csv) ${req ? "*" : "(optional)"}</label><input type="file" id="study_f_${p}" accept=".csv,.txt" /></div>`;
+    return `<details class="card desk-only" id="studyCard" style="border-color: var(--gold);">
+      <summary style="cursor:pointer; font-weight:800; color:var(--gold-bright);">📈 UK Jobs Price Study — MT5 Files (Admin Only)</summary>
+      <p style="font-size:0.8rem; color:var(--muted); margin:0.7rem 0;">Measures how GBP pairs moved around the ONS release and which entry, stop and target combinations survived. The files are read in this browser tab and never uploaded. It uses prices only, so it cannot test the trap rule (that needs forecasts and actuals).</p>
+      <div class="form-grid">
+        ${fileIn("GBPUSD", true)}${fileIn("GBPJPY", false)}${fileIn("EURGBP", false)}
+        <div><label>File-clock time of the release bar (07:00 UK = 09:00 on most brokers)</label><input type="text" id="study_rel" value="09:00" /></div>
+        <div><label>Round-trip cost (GBP/USD pips)</label><input type="number" id="study_cost" value="2" step="0.5" /></div>
+        <div><label>Skip releases with a first-minute move under (GBP/USD pips)</label><input type="number" id="study_min" value="3" step="0.5" /></div>
+      </div>
+      <label style="margin-top:0.8rem;">Release dates (one per line, YYYY-MM-DD). Pre-filled from the research workbook, so please confirm them against the ONS calendar.</label>
+      <textarea id="study_dates" rows="6" style="width:100%; background:#04140f; border:1px solid var(--border); color:#fff; padding:0.5rem; border-radius:6px;">${STUDY_DATES.join(NL)}</textarea>
+      <div style="display:flex; gap:0.6rem; flex-wrap:wrap; margin-top:0.8rem;">
+        <button class="btn" onclick="runStudy()">▶ Run Study</button>
+        <button class="btn-outline" onclick="studyDownload()">⬇️ Download Per-Release CSV</button>
+      </div>
+      <p id="studyMsg" style="font-size:0.82rem; margin-top:0.5rem; color:var(--gold);"></p>
+      <div id="studyOut"></div>
+    </details>`;
+  }
+
+  async function studyReadFile(file, parser, onProgress) {
+    const head = new Uint8Array(await file.slice(0, 4).arrayBuffer());
+    const label = (head[0] === 0xFF && head[1] === 0xFE) ? "utf-16le" : (head[0] === 0xFE && head[1] === 0xFF) ? "utf-16be" : "utf-8";
+    if (file.stream && typeof TextDecoderStream !== "undefined") {
+      const reader = file.stream().pipeThrough(new TextDecoderStream(label)).getReader();
+      for (;;) {
+        const { value, done } = await reader.read();
+        if (done) break;
+        studyFeed(parser, value, false);
+        onProgress(parser.rows);
+      }
+      studyFeed(parser, "", true);
+    } else {
+      studyFeed(parser, new TextDecoder(label).decode(await file.arrayBuffer()), true);
+    }
+  }
+
+  async function runStudy() {
+    if (!(currentUser && currentUser.is_admin)) return;
+    const msg = document.getElementById("studyMsg");
+    const out = document.getElementById("studyOut");
+    const dates = document.getElementById("study_dates").value.split(NL).map(s => s.trim()).filter(Boolean);
+    const rel = document.getElementById("study_rel").value.trim().split(":");
+    const R = Number(rel[0]) * 60 + Number(rel[1]);
+    if (!dates.length || !isFinite(R)) { msg.innerText = "Check the release dates and the release-bar time."; return; }
+    const gu = document.getElementById("study_f_GBPUSD").files[0];
+    if (!gu) { msg.innerText = "Choose the GBPUSD file first."; return; }
+    const parsed = {};
+    try {
+      for (const p of ["GBPUSD", "GBPJPY", "EURGBP"]) {
+        const f = document.getElementById("study_f_" + p).files[0];
+        if (!f) continue;
+        const parser = studyNewParser(new Set(dates), R);
+        await studyReadFile(f, parser, n => { msg.innerText = `Reading ${p}: ${n.toLocaleString()} rows...`; });
+        if (!parser.kept) { msg.innerText = `${p}: no bars found on the release dates. Check the file format, the dates and the release-bar time.`; return; }
+        parsed[p] = parser;
+      }
+      msg.innerText = "Analysing...";
+      studyLast = studyAnalyse(parsed, dates, R, { cost: Number(document.getElementById("study_cost").value) || 1, minMove: Number(document.getElementById("study_min").value) || 0 });
+      out.innerHTML = studyRender(studyLast);
+      msg.innerText = "Done.";
+    } catch (e) {
+      msg.innerText = "Could not finish the study: " + (e && e.message ? e.message : "unknown error");
+    }
+  }
+
+  function studyRender(res) {
+    const T = (head, body) => `<div style="overflow-x:auto;"><table><thead><tr>${head.map(h => `<th>${esc(h)}</th>`).join("")}</tr></thead><tbody>${body}</tbody></table></div>`;
+    const row = cells => `<tr>${cells.map(c => `<td>${c}</td>`).join("")}</tr>`;
+    const flagged = res.timing.filter(t => !t.found || !(t.ratio >= 2));
+    let html = `<h2 style="margin-top:1.1rem;"><span>1. Release check</span></h2>
+      <p style="font-size:0.85rem; margin-bottom:0.5rem;">${res.timing.length - flagged.length} of ${res.timing.length} dates show a clear volume spike at the release bar. ${flagged.length ? "Check these (wrong date, wrong clock offset, or missing data): <strong>" + esc(flagged.map(t => t.date + " " + t.weekday).join(", ")) + "</strong>" : "All dates look right."}</p>
+      <p style="font-size:0.8rem; color:var(--muted);">Discovery set (used to pick rules): ${res.disc.length} releases. Holdout set (used to judge them): ${res.hold.length} releases.</p>`;
+    Object.keys(res.pairs).forEach(p => {
+      const r = res.pairs[p];
+      const q = a => `${fx(sMedian(a))} (25–75%: ${fx(sQuant(a, 0.25))}–${fx(sQuant(a, 0.75))}, 90%: ${fx(sQuant(a, 0.9))})`;
+      const pc = c => c.n ? `${c.c}/${c.n} (${Math.round(c.c / c.n * 100)}%)` : "—";
+      const rc = c => c.n ? `${c.rec}/${c.n} (${Math.round(c.rec / c.n * 100)}%)` : "—";
+      html += `<h2 style="margin-top:1.2rem;"><span>2. ${esc(p)} — ${r.n} releases (stop scale ×${fx(r.scale, 2)})</span></h2>` + T(["Measure", "Result"], [
+        row(["First-minute move, pips", q(r.move.first)]),
+        row(["15-minute range, pips", q(r.move.range)]),
+        row(["First move still right after 15 min (all / discovery / holdout)", `${pc(r.cont.all)} | ${pc(r.cont.disc)} | ${pc(r.cont.hold)}`]),
+        row(["Traded back through the release price within 15 min (all / discovery / holdout)", `${rc(r.cont.all)} | ${rc(r.cont.disc)} | ${rc(r.cont.hold)}`])].join(""));
+      html += `<p style="font-size:0.85rem; margin:0.8rem 0 0.4rem;"><strong>Trading the first-minute direction.</strong> Best 5 of ${r.combos} rule combinations on the discovery set, then how they did on the holdout:</p>` +
+        T(["Entry", "Stop (pips)", "Target (R)", "Exit (min)", "Disc. trades", "Disc. avg R", "Holdout trades", "Holdout win %", "Holdout avg R"],
+          r.top.map(m => row([esc(m.d.entry), fx(m.d.stop), m.d.tr, m.d.ex, m.d.n, fx(m.d.avgR, 2), m.h.n, fx(m.h.win, 0), fx(m.h.avgR, 2)])).join("") || row(["Not enough trades (need 5 in each set)", "", "", "", "", "", "", "", ""]));
+      html += `<p style="font-size:0.85rem; margin:0.6rem 0;">Share of ALL ${r.combos} combinations that made money on the holdout: <strong>${fx(r.posHold, 0)}%</strong>. Median holdout average R: <strong>${fx(r.medHold, 2)}</strong>. If most combinations lose, a good-looking top row is luck.</p>`;
+      html += T(["Entry method", "Avg R, discovery", "Avg R, holdout"], r.byEntry.map(b => row([esc(b.entry + ": " + b.name), fx(b.disc, 3), fx(b.hold, 3)])).join(""));
+      html += `<p style="font-size:0.85rem; margin:0.6rem 0 0.3rem;">Cost sensitivity (holdout, all combinations):</p>` +
+        T(["Round-trip cost (pips)", "Share profitable", "Median avg R"], r.sens.map(s => row([fx(s.cost, 1), fx(s.share, 0) + "%", fx(s.med, 3)])).join(""));
+    });
+    html += `<p style="font-size:0.78rem; color:var(--muted); margin-top:1rem;">⚠️ A small sample: about ${res.hold.length} holdout releases means a few trades per rule. Treat this as a first look, not proof. Pullback entries assume a fill whenever price touches the level, which flatters them.</p>`;
+    return html;
+  }
+
+  function studyDownload() {
+    if (!studyLast) { document.getElementById("studyMsg").innerText = "Run the study first."; return; }
+    const lines = ["pair,date,dir,first_move_pips,range15_pips,net15_pips,continued15,recovered_ref15,vol_ratio"];
+    Object.keys(studyLast.pairs).forEach(p => studyLast.pairs[p].rows.forEach(r =>
+      lines.push([p, r.date, r.dir, fx(r.firstMove, 2), fx(r.range15, 2), fx(r.net15, 2), r.continued, r.recovered, fx(r.volRatio, 2)].join(","))));
+    const a = document.createElement("a");
+    a.href = URL.createObjectURL(new Blob([lines.join(NL)], { type: "text/csv" }));
+    a.download = "uk_jobs_price_study.csv";
+    a.click();
+    URL.revokeObjectURL(a.href);
+  }
+
   // ---- one-time admin setup: new tabs, desk views, schedule panels, queue manager ----
   let v2Ready = false;
   function setupV2Desk() {
@@ -6109,8 +5980,8 @@ def index():
     const gbpCpiTab = document.getElementById("tab" + tabIdFor("GBP_CPI"));
     if (gbpCpiTab) gbpCpiTab.insertAdjacentHTML("afterend", v3TabBtn); else tabsBox.insertAdjacentHTML("beforeend", v3TabBtn);
     document.getElementById("newViews").insertAdjacentHTML("beforeend", buildJobsV3View());
-    // the jobs schedule/publish card lived in the retired V2 tab; it moves into the v3 tab
-    document.getElementById("gbpj3ScheduleHost").insertAdjacentHTML("beforeend", schedulePanelHtml("GBP_JOBS"));
+    // the jobs schedule/publish card sits under the v3 result, like every other tab
+    document.getElementById("gbpj3DeskCard").insertAdjacentHTML("afterend", schedulePanelHtml("GBP_JOBS"));
     TAB_ORDER.forEach(k => {
       if (k === "GBP_JOBS_V3") return;   // model terminal, not a publishable event type
       const host = document.getElementById(MODS[k].prefix + "DeskCard");
@@ -6120,8 +5991,8 @@ def index():
     document.getElementById("queueCard").insertAdjacentHTML("beforebegin", payAdminHtml());
     document.getElementById("queueCard").insertAdjacentHTML("beforebegin", relLedgerHtml());
     document.getElementById("queueCard").insertAdjacentHTML("beforebegin", calibrationHtml());
+    document.getElementById("queueCard").insertAdjacentHTML("beforebegin", studyCardHtml());
     v3Live();
-    v3Sync(false);
     document.getElementById("curFilter").innerHTML = ["ALL", "USD", "GBP", "EUR"].map(c =>
       `<button class="cur-chip${c === "ALL" ? " active" : ""}" data-cur="${c}" onclick="setCurFilter('${c}')">${FILTER_LABEL[c]}</button>`).join("");
   }
