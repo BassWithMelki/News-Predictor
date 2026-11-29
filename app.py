@@ -3293,19 +3293,6 @@ def index():
   .cur-filter { display: flex; gap: 0.5rem; flex-wrap: wrap; margin-bottom: 0.9rem; }
   .cur-chip { padding: 0.5rem 1rem; border-radius: 999px; border: 1px solid var(--border); background: var(--card); color: var(--muted); font-weight: 800; cursor: pointer; font-size: 0.85rem; }
   .cur-chip.active { border-color: var(--gold); color: var(--gold-bright); background: #04140f; }
-  /* ---- UK Jobs v3: score gauge (everything else reuses the standard card styles) ---- */
-  .v3-gauge { position: relative; height: 62px; margin: 0.6rem 0 1.1rem; }
-  .v3-track { position: absolute; top: 22px; left: 0; right: 0; height: 16px; border-radius: 8px; border: 1px solid var(--border);
-              background: linear-gradient(90deg, #7f1d1d 0%, #3f2a12 34%, #1b3a2c 50%, #3f2a12 66%, #14532d 100%); }
-  .v3-band { position: absolute; top: 17px; height: 26px; border-radius: 7px; background: rgba(212,175,55,0.16);
-             border: 1px dashed var(--gold); pointer-events: none; }
-  .v3-needle { position: absolute; top: 8px; width: 2px; height: 44px; background: var(--gold-bright);
-               box-shadow: 0 0 8px rgba(243,207,101,0.85); }
-  .v3-needle span { position: absolute; top: -18px; left: 50%; transform: translateX(-50%); font-size: 0.7rem;
-                    font-weight: 900; color: var(--gold-bright); white-space: nowrap; }
-  .v3-scale { position: absolute; bottom: -10px; left: 0; right: 0; height: 10px; font-size: 0.62rem; color: var(--muted); }
-  .v3-scale span { position: absolute; transform: translateX(-50%); white-space: nowrap; }
-  table.v3-table td.num, table.v3-table th.num { text-align: right; font-variant-numeric: tabular-nums; }
   .pill { display: inline-block; padding: 0.15rem 0.55rem; border-radius: 999px; font-size: 0.72rem; font-weight: 800; border: 1px solid var(--border); }
   .pill.up { color: var(--gold-bright); border-color: var(--gold); }
   .pill.live { color: #fff; background: #7f1d1d; border-color: var(--red); }
@@ -4373,25 +4360,25 @@ def index():
       ],
       checks: [],
       note: "LFS divergence filter is automatic: if HMRC PAYE and REC placements point in opposite directions, the gate widens from ±25 to ±32.",
-      labels: { up: "HAWKISH WAGE-LED JOBS (GBP BULLISH)", down: "SOFT WAGE-LED JOBS (GBP BEARISH)", flat: "NO-TRADE / LOW EDGE" }
+      labels: { up: "UPSIDE SPIKE", down: "DOWNSIDE SPIKE", flat: "NO TRADE" }
     },
     GBP_JOBS_V3: {
-      cur: "GBP", prefix: "gbpj3", api: "/api/predict-gbp-jobs-v3",
-      title: "UK Jobs v3 — Spike Predictor", heading: "UK Jobs v3 Leading Proxies",
-      tabLabel: "🇬🇧 UK Jobs v3",
+      cur: "GBP", prefix: "gbpjobs", api: "/api/predict-gbp-jobs-v3", title: "UK Jobs v3",
+      heading: "UK Jobs v3 Leading Proxies", tabLabel: "🇬🇧 UK Jobs v3",
       fields: [
-        ["dmp_curr", "BoE DMP Wage Expectations (%) — current [20%]", 4.2, 0.1],
-        ["dmp_prev", "BoE DMP Wage Expectations (%) — previous", 4.2, 0.1],
-        ["rec_sal_curr", "REC Starting Salaries — current [15%]", 53.5, 0.1],
-        ["rec_sal_prev", "REC Starting Salaries — previous", 52.0, 0.1],
-        ["rec_perm_curr", "REC Permanent Placements — current [25%]", 48.5, 0.1],
-        ["rec_perm_prev", "REC Permanent Placements — previous", 47.0, 0.1],
-        ["pmi_curr", "UK PMI Employment — current [20%]", 50.8, 0.1],
-        ["pmi_prev", "UK PMI Employment — previous", 49.9, 0.1],
+        ["dmp_curr", "BoE DMP Wage Expectations (%) [20%]", 4.2, 0.1],
+        ["dmp_prev", "BoE DMP Wage Expectations Prev", 4.2, 0.1],
+        ["rec_sal_curr", "REC Starting Salaries Index [15%]", 53.5, 0.1],
+        ["rec_sal_prev", "REC Starting Salaries Prev", 52.0, 0.1],
+        ["rec_perm_curr", "REC Permanent Placements [25%]", 48.5, 0.1],
+        ["rec_perm_prev", "REC Permanent Placements Prev", 47.0, 0.1],
+        ["pmi_curr", "UK PMI Employment Index [20%]", 50.8, 0.1],
+        ["pmi_prev", "UK PMI Employment Prev", 49.9, 0.1],
         ["paye_k", "HMRC PAYE Payrolls Change (K) [12%]", 15.0, 1],
-        ["adzuna_pct", "Adzuna Job Ads (% Δ) [8%]", 1.2, 0.1]
+        ["adzuna_pct", "Adzuna Job Ads % Δ [8%]", 1.2, 0.1]
       ],
       checks: [],
+      note: "Gate rules, first match wins: Wage Override ±22, LFS Divergence ±32, Confirmed Breadth/Volume ±20, otherwise ±25.",
       labels: { up: "UPSIDE SPIKE", down: "DOWNSIDE SPIKE", flat: "NO TRADE" }
     },
     EUR_CPI: {
@@ -4484,6 +4471,8 @@ def index():
       ["core_or_services_forecast", "Services Flash PMI Forecast", 51.0, 0.1], ["core_or_services_actual", "Services Flash PMI Actual", 51.8, 0.1]] }
   };
 
+  DEC.GBP_JOBS_V3 = DEC.GBP_JOBS;
+
   function decoderFormHtml(key, idp, inputs) {
     const cfg = DEC[key];
     const inp = inputs || {};
@@ -4521,7 +4510,7 @@ def index():
     const note = m.note ? `<p style="font-size:0.8rem; color:var(--muted); margin-top:0.75rem;">${esc(m.note)}</p>` : "";
     return `<div id="view${tabIdFor(key)}" class="grid hidden">
       <div class="card desk-only">
-        <h2><span>1. ${esc(m.heading)}</span> <span style="font-size:0.75rem; color:var(--muted);">${FLAG[m.cur]} ${m.cur} V2</span></h2>
+        <h2><span>1. ${esc(m.heading)}</span> <span style="font-size:0.75rem; color:var(--muted);">${FLAG[m.cur]} ${m.cur} ${(key === "GBP_JOBS_V3" || key === "EUR_CPI") ? "v3" : "V2"}</span></h2>
         <div class="form-grid">${selHtml(m.selects)}${fields}${selHtml(m.selectsAfter)}${checks}</div>${m.extraHtml || ""}${note}
         <button class="btn" style="width:100%; margin-top:1rem;" onclick="calcGeneric('${key}')">Calculate ${esc(m.heading.replace(' Leading Proxies', ''))} Outcome &amp; FX Spikes</button>
       </div>
@@ -4547,188 +4536,6 @@ def index():
       </div>
     </div>`;
   }
-
-  // ==========================================================================
-  // UK Jobs v3: Module 1 (pre-news spike predictor) and Module 2 (post-news matrix).
-  // Same layout as the other modules. The browser recalculates as you type; the server copy
-  // (/api/predict-gbp-jobs-v3) runs a moment later and is the one that gets published.
-  // ==========================================================================
-  const V3_ORDER = ["dmp", "sal", "perm", "pmi", "paye", "adzuna"];
-  const V3_W = { dmp: 0.20, sal: 0.15, perm: 0.25, pmi: 0.20, paye: 0.12, adzuna: 0.08 };
-  const V3_LABEL = { dmp: "BoE DMP wage expectations", sal: "REC starting salaries", perm: "REC permanent placements",
-                     pmi: "UK PMI employment", paye: "HMRC PAYE payrolls change", adzuna: "Adzuna job ads" };
-  const V3_DEFAULTS = { dmp_curr: 4.2, dmp_prev: 4.2, rec_sal_curr: 53.5, rec_sal_prev: 52.0, rec_perm_curr: 48.5,
-                        rec_perm_prev: 47.0, pmi_curr: 50.8, pmi_prev: 49.9, paye_k: 15, adzuna_pct: 1.2 };
-  // Module 2 reads this: { composite, gate, verdict, ... } from the latest calculation
-  const V3_STATE = { live: null, matrix: false };
-  let v3Timer = null;
-
-  function v3c(v) { return Math.max(-100, Math.min(100, v)); }
-  const v3Sign = n => (n >= 0 ? "+" : "") + n.toFixed(2);
-
-  function v3Engine(i) {
-    const permDelta = i.rec_perm_curr - i.rec_perm_prev;
-    const permMom = permDelta * (Math.abs(permDelta) >= 3.0 ? 10 : 5);
-    const s = {
-      dmp: v3c((i.dmp_curr - 3.5) * 40 + (i.dmp_curr - i.dmp_prev) * 20),
-      sal: v3c((i.rec_sal_curr - 50) * 10 + (i.rec_sal_curr - i.rec_sal_prev) * 5),
-      perm: v3c((i.rec_perm_curr - 50) * 10 + permMom),
-      pmi: v3c((i.pmi_curr - 50) * 15 + (i.pmi_curr - i.pmi_prev) * 10),
-      paye: v3c((i.paye_k / 30.0) * 100),
-      adzuna: v3c((i.adzuna_pct / 5.0) * 100)
-    };
-    const composite = V3_ORDER.reduce((a, k) => a + s[k] * V3_W[k], 0);
-    const pos = V3_ORDER.filter(k => s[k] > 0).length;
-    const neg = V3_ORDER.filter(k => s[k] < 0).length;
-    const wage = i.dmp_curr >= 5.0 && i.rec_sal_curr >= 57.0 && composite > 0;
-    const div = (i.paye_k > 0 && i.rec_perm_curr < 50) || (i.paye_k < 0 && i.rec_perm_curr > 50);
-    const vol = (i.paye_k <= -20 && i.rec_perm_curr <= 48) || (i.paye_k >= 20 && i.rec_perm_curr >= 52);
-    const unan = pos >= 5 || neg >= 5;
-    let gate, rule;
-    if (wage) { gate = 22; rule = "Wage Override (±22)"; }
-    else if (div) { gate = 32; rule = "LFS Divergence Filter (±32)"; }
-    else if (vol || unan) { gate = 20; rule = "Confirmed Breadth/Volume (±20)"; }
-    else { gate = 25; rule = "Standard Baseline Gate (±25)"; }
-    let verdict, vcode, summary;
-    if (composite >= gate) {
-      verdict = "UPSIDE SPIKE"; vcode = "UPSIDE";
-      summary = `Composite ${v3Sign(composite)} is above the +${gate} gate (${rule}). Lean GBP up once the print confirms.`;
-    } else if (composite <= -gate) {
-      verdict = "DOWNSIDE SPIKE"; vcode = "DOWNSIDE";
-      summary = `Composite ${v3Sign(composite)} is below the -${gate} gate (${rule}). Lean GBP down once the print confirms.`;
-    } else {
-      verdict = "NO TRADE"; vcode = "NO_TRADE";
-      summary = `Composite ${v3Sign(composite)} is inside the ±${gate} gate (${rule}). No pre-news edge: stand aside and let the print decide.`;
-    }
-    return { composite: composite, gate: gate, gate_rule: rule, verdict: verdict, verdict_code: vcode, summary: summary,
-             pos_count: pos, neg_count: neg,
-             breakdown: V3_ORDER.map(k => ({ label: V3_LABEL[k], score: s[k], weight: V3_W[k], contribution: s[k] * V3_W[k] })) };
-  }
-
-  function v3ReadInputs() {
-    const out = {};
-    MODS.GBP_JOBS_V3.fields.forEach(f => {
-      const el = document.getElementById("gbpj3_" + f[0]);
-      const raw = el ? String(el.value).trim() : "";
-      const v = Number(raw);
-      out[f[0]] = (raw !== "" && isFinite(v)) ? v : V3_DEFAULTS[f[0]];
-    });
-    return out;
-  }
-
-  function v3GaugeHtml(composite, gate) {
-    const pos = v => Math.max(0, Math.min(100, (v + 100) / 2));
-    const lbl = (v, t) => `<span style="left:${pos(v)}%;">${t}</span>`;
-    return `<div class="v3-track"></div>
-      <div class="v3-band" style="left:${pos(-gate)}%; width:${pos(gate) - pos(-gate)}%;"></div>
-      <div class="v3-needle" style="left:${pos(composite)}%;"><span>${v3Sign(composite)}</span></div>
-      <div class="v3-scale">${lbl(-100, "−100")}${lbl(-gate, "−" + gate)}${lbl(0, "0")}${lbl(gate, "+" + gate)}${lbl(100, "+100")}</div>`;
-  }
-
-  function v3Paint(res) {
-    const set = (id, html) => { const el = document.getElementById(id); if (el) el.innerHTML = html; };
-    const cls = res.verdict_code === "UPSIDE" ? "bull" : res.verdict_code === "DOWNSIDE" ? "bear" : "neut";
-    const badge = document.getElementById("gbpj3Bias");
-    if (badge) { badge.innerText = res.verdict; badge.className = "big-score " + cls; }
-    set("gbpj3Tier", esc(res.gate_rule));
-    set("gbpj3Score", `Composite: ${v3Sign(res.composite)} | Gate: ±${res.gate}`);
-    set("gbpj3Summary", esc(res.summary));
-    set("gbpj3Gauge", v3GaugeHtml(res.composite, res.gate));
-    const rows = res.breakdown.map(b => {
-      const c = b.score > 0 ? "bull" : b.score < 0 ? "bear" : "neut";
-      return `<tr><td>${esc(b.label)}</td><td class="num ${c}">${v3Sign(b.score)}</td><td class="num">${Math.round(b.weight * 100)}%</td><td class="num ${c}">${v3Sign(b.contribution)}</td></tr>`;
-    }).join("");
-    set("gbpj3Body", `<div style="overflow-x:auto;"><table class="v3-table">
-      <thead><tr><th>Indicator</th><th class="num">Score (−100…+100)</th><th class="num">Weight</th><th class="num">Contribution</th></tr></thead>
-      <tbody>${rows}<tr><td><strong>Composite</strong></td><td></td><td class="num">100%</td><td class="num"><strong>${v3Sign(res.composite)}</strong></td></tr></tbody></table></div>`);
-    if (res.pairs) set("gbpj3Pairs", pairRows(res.pairs));
-    v3Module2Banner();
-  }
-
-  function v3Live() {
-    const res = v3Engine(v3ReadInputs());
-    V3_STATE.live = res;
-    v3Paint(res);
-    clearTimeout(v3Timer);
-    v3Timer = setTimeout(v3Sync, 500);   // the server copy follows once typing pauses
-  }
-
-  async function v3Sync() {
-    const inp = v3ReadInputs();
-    const { ok, data } = await apiPost(MODS.GBP_JOBS_V3.api, { user_email: currentUser ? currentUser.email : "", ...inp });
-    if (!ok) { set_v3_pairs_msg("Could not reach the server: " + errText(data)); return; }
-    V3_STATE.live = data;
-    v3Paint(data);
-  }
-
-  function set_v3_pairs_msg(msg) {
-    const el = document.getElementById("gbpj3Pairs");
-    if (el) el.innerHTML = `<tr><td colspan="4" style="color:var(--muted);">${esc(msg)}</td></tr>`;
-  }
-
-  function v3Defaults() {
-    MODS.GBP_JOBS_V3.fields.forEach(f => { const el = document.getElementById("gbpj3_" + f[0]); if (el) el.value = V3_DEFAULTS[f[0]]; });
-    v3Live();
-  }
-
-  // ---- Module 2: post-news matrix (placeholder until the backtest data arrives) ----
-  function v3Module2Banner() {
-    const el = document.getElementById("m2Banner");
-    const sig = V3_STATE.live;
-    if (!el || !sig) return;
-    const cls = sig.verdict_code === "UPSIDE" ? "bull" : sig.verdict_code === "DOWNSIDE" ? "bear" : "neut";
-    el.innerHTML = `Pre-news signal from Module 1: <span class="big-score ${cls}" style="font-size:0.95rem;">${esc(sig.verdict)}</span>
-      <span style="font-size:0.82rem; color:var(--muted);"> composite ${v3Sign(sig.composite)} | gate ±${sig.gate}</span>`;
-  }
-
-  function m2Load() {
-    V3_STATE.matrix = true;
-    document.getElementById("mod2Body").innerHTML = `
-      <div class="verdict-box" id="m2Banner" style="margin-bottom:0.9rem;"></div>
-      ${decoderFormHtml("GBP_JOBS", "dec_gbpjobs", null)}
-      <p style="font-size:0.75rem; color:var(--muted); margin-top:0.7rem;">⚠️ Not calibrated yet: these are the installed decoder rules, not tested ones. The decoder will use the Module 1 signal above once the backtest data is in.</p>`;
-    v3Module2Banner();
-  }
-
-  function buildJobsV3View() {
-    const m = MODS.GBP_JOBS_V3;
-    const fields = m.fields.map(f =>
-      `<div><label>${esc(f[1])}</label><input type="number" id="gbpj3_${f[0]}" value="${f[2]}" step="${f[3]}" oninput="v3Live()" /></div>`).join("");
-    return `<div id="view${tabIdFor("GBP_JOBS_V3")}" class="grid hidden">
-      <div class="card desk-only">
-        <h2><span>1. ${esc(m.heading)}</span><span style="font-size:0.75rem; color:var(--muted);">🇬🇧 GBP v3</span></h2>
-        <div class="form-grid">${fields}</div>
-        <p style="font-size:0.8rem; color:var(--muted); margin-top:0.75rem;">The result updates as you type. Gate rules apply in this order: Wage Override ±22, LFS Divergence ±32, Confirmed Breadth/Volume ±20, otherwise ±25.</p>
-        <button class="btn-outline" style="width:100%; margin-top:0.85rem;" onclick="v3Defaults()">Reset to test values</button>
-      </div>
-      <div>
-        <div class="card desk-only" id="gbpj3DeskCard">
-          <h2><span>2. ${esc(m.title)} — FX Spike Matrix</span><span id="gbpj3Tier" style="font-size:0.75rem; color:var(--gold);"></span></h2>
-          <div class="verdict-box">
-            <div style="display:flex; justify-content:space-between; align-items:center; flex-wrap:wrap; gap:0.4rem; margin-bottom:0.4rem;">
-              <span id="gbpj3Bias" class="big-score neut">READY</span>
-              <span id="gbpj3Score" style="font-weight:700;"></span>
-            </div>
-            <p id="gbpj3Summary" style="font-size:0.88rem; color:#d1d5db;"></p>
-          </div>
-          <div class="v3-gauge" id="gbpj3Gauge"></div>
-          <div id="gbpj3Body"></div>
-          <table style="margin-top:1rem;">
-            <thead><tr><th>Pair / Asset</th><th>Direction</th><th>Est. 15m Range</th><th>Execution Note</th></tr></thead>
-            <tbody id="gbpj3Pairs"></tbody>
-          </table>
-        </div>
-        <div class="card desk-only" id="mod2Card">
-          <h2><span>3. Module 2 — Post-News Matrix</span><span id="mod2Badge" class="pill up">NOT CALIBRATED</span></h2>
-          <div id="mod2Body">
-            <p style="font-size:0.85rem; color:var(--muted); margin-bottom:0.8rem;">Reads the Module 1 signal automatically and opens the post-release decoder for the ONS print.</p>
-            <button class="btn" style="width:100%;" onclick="m2Load()">Load Post-News Matrix</button>
-          </div>
-        </div>
-      </div>
-    </div>`;
-  }
-
 
   function genericPayload(key) {
     const m = MODS[key];
@@ -4783,6 +4590,20 @@ def index():
       if (px) px.value = d.signal.indexOf("DO NOT TRADE") === 0 ? "DO NOT TRADE" : d.signal;
       return;
     }
+    if (key === "GBP_JOBS_V3" && d.composite !== undefined && d.breakdown) {
+      const upJ = d.bias === "HOTTER", downJ = d.bias === "COOLER";
+      const badge = document.getElementById(p + "Bias");
+      badge.innerText = d.verdict;
+      badge.className = "big-score " + (upJ ? "bull" : downJ ? "bear" : "neut");
+      document.getElementById(p + "Tier").innerText = d.tier || "";
+      document.getElementById(p + "Score").innerText = `Composite: ${d.composite >= 0 ? "+" : ""}${d.composite.toFixed(2)} | Gate: ±${d.gate}`;
+      const sg = v => (v >= 0 ? "+" : "") + v.toFixed(2);
+      const rowsJ = d.breakdown.map(b => `<tr><td>${esc(b.label)}</td><td>${sg(b.score)}</td><td>${Math.round(b.weight * 100)}%</td><td>${sg(b.contribution)}</td></tr>`).join("");
+      document.getElementById(p + "Summary").innerHTML = esc(d.summary) +
+        `<details style="margin-top:0.7rem;"><summary style="cursor:pointer; color:var(--gold); font-size:0.82rem;">Show score breakdown</summary><div style="overflow-x:auto;"><table style="margin-top:0.5rem;"><thead><tr><th>Indicator</th><th>Score</th><th>Weight</th><th>Contribution</th></tr></thead><tbody>${rowsJ}</tbody></table></div></details>`;
+      document.getElementById(p + "Pairs").innerHTML = pairRows(d.pairs);
+      return;
+    }
     const up = d.bias === "HOTTER", down = d.bias === "COOLER";
     const el = document.getElementById(p + "Bias");
     el.innerText = up ? m.labels.up : down ? m.labels.down : m.labels.flat;
@@ -4814,7 +4635,6 @@ def index():
         loadedTab[k] = true;
         if (k === "USD_PPI") { ppiLoaded = true; calcPPI(); }
         else if (k === "USD_FOMC") { fomcLoaded = true; calcFOMC(); }
-        else if (k === "GBP_JOBS_V3") { v3Live(); }
         else if (MODS[k].fields) { calcGeneric(k); }
       }
     });
@@ -4849,7 +4669,7 @@ def index():
   }
 
   function payloadForKey(key) {
-    if (key === "GBP_JOBS") return v3ReadInputs();   // V2 model retired: the desk publishes the v3 read
+    if (key === "GBP_JOBS") return genericPayload("GBP_JOBS_V3");   // the desk publishes the v3 read
     return USD_PAYLOAD[key] ? USD_PAYLOAD[key]() : genericPayload(key);
   }
 
@@ -4876,7 +4696,7 @@ def index():
         else if (key === "USD_CPI") renderForecast("cpi", calc.data, false);
         else if (key === "USD_PPI") renderPPI(calc.data);
         else if (key === "USD_FOMC") renderFOMC(calc.data);
-        else renderGeneric(key, calc.data);
+        else renderGeneric(key === "GBP_JOBS" ? "GBP_JOBS_V3" : key, calc.data);
       }
       const pub = await apiPost("/api/admin/publish-event", {
         event_id: key, currency: m.cur, title: m.title, release_utc: releaseUtc,
@@ -5972,16 +5792,12 @@ def index():
     if (v2Ready) return;
     v2Ready = true;
     const tabsBox = document.getElementById("tabsBox");
-    ["GBP_CPI", "EUR_CPI", "EUR_PMI"].forEach(k => {
+    ["GBP_CPI", "GBP_JOBS_V3", "EUR_CPI", "EUR_PMI"].forEach(k => {
       tabsBox.insertAdjacentHTML("beforeend", `<button class="tab" id="tab${tabIdFor(k)}" onclick="switchTab('${k}')">${MODS[k].tabLabel}</button>`);
       document.getElementById("newViews").insertAdjacentHTML("beforeend", buildDeskView(k));
     });
-    const v3TabBtn = `<button class="tab" id="tab${tabIdFor("GBP_JOBS_V3")}" onclick="switchTab('GBP_JOBS_V3')">${MODS.GBP_JOBS_V3.tabLabel}</button>`;
-    const gbpCpiTab = document.getElementById("tab" + tabIdFor("GBP_CPI"));
-    if (gbpCpiTab) gbpCpiTab.insertAdjacentHTML("afterend", v3TabBtn); else tabsBox.insertAdjacentHTML("beforeend", v3TabBtn);
-    document.getElementById("newViews").insertAdjacentHTML("beforeend", buildJobsV3View());
     // the jobs schedule/publish card sits under the v3 result, like every other tab
-    document.getElementById("gbpj3DeskCard").insertAdjacentHTML("afterend", schedulePanelHtml("GBP_JOBS"));
+    document.getElementById("gbpjobsDeskCard").insertAdjacentHTML("afterend", schedulePanelHtml("GBP_JOBS"));
     TAB_ORDER.forEach(k => {
       if (k === "GBP_JOBS_V3") return;   // model terminal, not a publishable event type
       const host = document.getElementById(MODS[k].prefix + "DeskCard");
@@ -5992,7 +5808,6 @@ def index():
     document.getElementById("queueCard").insertAdjacentHTML("beforebegin", relLedgerHtml());
     document.getElementById("queueCard").insertAdjacentHTML("beforebegin", calibrationHtml());
     document.getElementById("queueCard").insertAdjacentHTML("beforebegin", studyCardHtml());
-    v3Live();
     document.getElementById("curFilter").innerHTML = ["ALL", "USD", "GBP", "EUR"].map(c =>
       `<button class="cur-chip${c === "ALL" ? " active" : ""}" data-cur="${c}" onclick="setCurFilter('${c}')">${FILTER_LABEL[c]}</button>`).join("");
   }
