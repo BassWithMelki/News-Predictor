@@ -770,7 +770,7 @@ def predict_nfp(data: NFPInput, user: str = Depends(require_admin)):
     assets = [
         {"pair": "XAU/USD (Gold)", "base": 210, "inv": True,  "note": "Highest liquidity & spike ($18–$26 move); let 1m wick settle before entry"},
         {"pair": "USD/JPY",        "base": 85,  "inv": False, "note": "Tracks 2Y/10Y Treasury yields directly"},
-        {"pair": "EUR/USD",        "base": 72,  "inv": True,  "note": "Cleanest trend continuation after 5m candle"},
+        {"pair": "EUR/USD",        "base": 72,  "inv": True,  "note": "Cleanest trend continuation after 5m candle", "measured": MEASURED_15M[("US_NFP", "EUR/USD")]},
         {"pair": "NAS100",         "base": 140, "inv": True,  "note": "Rate-sensitive; hot jobs/yields pressure tech equities"}
     ]
     impacts = []
@@ -785,7 +785,11 @@ def predict_nfp(data: NFPInput, user: str = Depends(require_admin)):
         else:
             direction = "BULLISH (BUY)" if a["inv"] else "BEARISH (SELL)"
             rng = f"{max(25, mid - 15)} – {mid + 20} pips"
-        impacts.append({"pair": a["pair"], "direction": direction, "range": rng, "note": a["note"]})
+        note = a["note"]
+        if a.get("measured"):
+            rng = _measured_range(a["measured"], mult) + (" (Chop)" if bias == "NEUTRAL" else "")
+            note = _measured_note(a)
+        impacts.append({"pair": a["pair"], "direction": direction, "range": rng, "note": note})
 
     return {"score": edge, "bias": bias, "tier": tier, "confidence": confidence, "summary": summary, "pairs": impacts}
 
@@ -929,6 +933,25 @@ def reset_password(req: ResetPasswordReq, request: Request):
 # ---------------------------------------------------------------------------
 # Shared helpers for the new spike matrices
 # ---------------------------------------------------------------------------
+# Measured 15-minute high-low range, in pips, after each release (MT5 1-minute study, Aug 2023 to Nov 2026).
+# q25 / med / q75 / q90 are percentiles across n releases. Only the event and pair combinations the study covered
+# are listed; every other row keeps its old estimate until it is measured too.
+MEASURED_15M = {
+    ("UK_JOBS", "GBP/USD"): {"q25": 13.0, "med": 18.4, "q75": 23.9, "q90": 30.2, "n": 40},
+    ("UK_JOBS", "GBP/JPY"): {"q25": 21.9, "med": 29.9, "q75": 35.5, "q90": 47.7, "n": 40},
+    ("US_NFP", "EUR/USD"):  {"q25": 41.5, "med": 46.4, "q75": 59.7, "q90": 67.5, "n": 30},
+    ("US_FOMC", "EUR/USD"): {"q25": 23.2, "med": 31.8, "q75": 41.7, "q90": 60.2, "n": 26},
+}
+
+def _measured_range(m, mult):
+    """Typical signal: the middle half of past releases. Strong signal (mult 1.2 or more): median up to the 90th percentile."""
+    lo, hi = (m["med"], m["q90"]) if mult >= 1.2 else (m["q25"], m["q75"])
+    return f"{round(lo)} – {round(hi)} pips"
+
+def _measured_note(a):
+    m = a["measured"]
+    return f"{a['note']} (measured: median 15m range {m['med']:g} pips over {m['n']} releases)"
+
 def _spike_rows(assets, bias_dir, mult, neutral_label="WHIPSAW / TWO-WAY"):
     """bias_dir: +1 = USD bullish, -1 = USD bearish, 0 = no edge."""
     rows = []
@@ -940,8 +963,12 @@ def _spike_rows(assets, bias_dir, mult, neutral_label="WHIPSAW / TWO-WAY"):
             direction = "BEARISH (SELL)" if a["inv"] else "BULLISH (BUY)"
         else:
             direction = "BULLISH (BUY)" if a["inv"] else "BEARISH (SELL)"
-        rows.append({"pair": a["pair"], "direction": direction,
-                     "range": f"{max(20, mid - 12)} – {mid + 15} pips", "note": a["note"]})
+        if a.get("measured"):
+            rows.append({"pair": a["pair"], "direction": direction,
+                         "range": _measured_range(a["measured"], mult), "note": _measured_note(a)})
+        else:
+            rows.append({"pair": a["pair"], "direction": direction,
+                         "range": f"{max(20, mid - 12)} – {mid + 15} pips", "note": a["note"]})
     return rows
 
 # ---------------------------------------------------------------------------
@@ -1148,7 +1175,7 @@ def predict_fomc(data: FOMCPreInput, user: str = Depends(require_admin)):
     assets = [
         {"pair": "XAU/USD (Gold)", "base": 260, "inv": True,  "note": "Two-stage spike: 2:00 PM ET Statement + 2:30 PM ET Chair Warsh Presser"},
         {"pair": "USD/JPY",        "base": 110, "inv": False, "note": "Moves with 2Y yields; the presser can reverse the statement move"},
-        {"pair": "EUR/USD",        "base": 90,  "inv": True,  "note": "Wait for the 5m close after the statement before entering"},
+        {"pair": "EUR/USD",        "base": 90,  "inv": True,  "note": "Wait for the 5m close after the statement before entering", "measured": MEASURED_15M[("US_FOMC", "EUR/USD")]},
         {"pair": "NAS100",         "base": 185, "inv": True,  "note": "Rate-sensitive; hawkish surprises pressure tech equities"},
     ]
     return {"score": score, "bias": bias, "verdict": verdict, "tier": tier, "gate": gate,
@@ -1418,8 +1445,8 @@ def predict_gbp_jobs(data: GBP_JobsInput, user: str = Depends(require_admin)):
         "HAWKISH WAGE-LED JOBS (GBP BULLISH): lean GBP up",
         "SOFT WAGE-LED JOBS (GBP BEARISH): lean GBP down")
     assets = [
-        {"pair": "GBP/JPY", "base": 110, "inv": False, "note": "Wage prints move BoE pricing; wait for the first 5m candle"},
-        {"pair": "GBP/USD", "base": 75,  "inv": False, "note": "Follows UK 2Y gilt repricing after the print"},
+        {"pair": "GBP/JPY", "base": 110, "inv": False, "note": "Wage prints move BoE pricing; wait for the first 5m candle", "measured": MEASURED_15M[("UK_JOBS", "GBP/JPY")]},
+        {"pair": "GBP/USD", "base": 75,  "inv": False, "note": "Follows UK 2Y gilt repricing after the print", "measured": MEASURED_15M[("UK_JOBS", "GBP/USD")]},
         {"pair": "EUR/GBP", "base": 45,  "inv": True,  "note": "Inverse leg; low liquidity around the 7:00 UK release"},
     ]
     return _v2_payload(score, buffer, reason, bias, verdict, tier, summary, assets, bias_dir, mult,
@@ -1499,8 +1526,8 @@ def _v3_engine(d) -> dict:
 
     mult = 0.55 if bias_dir == 0 else (1.2 if abs(composite) >= gate + 20 else 0.9)
     assets = [
-        {"pair": "GBP/JPY", "base": 110, "inv": False, "note": "Wage prints move BoE pricing; let the first 5m candle settle"},
-        {"pair": "GBP/USD", "base": 75,  "inv": False, "note": "Follows UK 2Y gilt repricing after the print"},
+        {"pair": "GBP/JPY", "base": 110, "inv": False, "note": "Wage prints move BoE pricing; let the first 5m candle settle", "measured": MEASURED_15M[("UK_JOBS", "GBP/JPY")]},
+        {"pair": "GBP/USD", "base": 75,  "inv": False, "note": "Follows UK 2Y gilt repricing after the print", "measured": MEASURED_15M[("UK_JOBS", "GBP/USD")]},
         {"pair": "EUR/GBP", "base": 45,  "inv": True,  "note": "Inverse leg; thin liquidity around the 07:00 UK release"},
     ]
     return {
@@ -1534,6 +1561,12 @@ def _classify(h, c, thr):
         return "CLEAN_BEAR"
     return "FLAT"
 
+# From the MT5 price study (Aug 2023 to Nov 2026, 40 UK labour releases): the first-minute move was still pointing the same
+# way 15 minutes later in 33 releases on GBP/USD and 26 on GBP/JPY, so fading it is the minority outcome.
+UK_JOBS_TRAP_CAUTION = ("CAUTION: over the last 40 UK jobs releases the first-minute move was still pointing the same way "
+                        "15 minutes later in 33 releases on GBP/USD and 26 on GBP/JPY, so fading it is the minority outcome. "
+                        "This is a possible trap, not a confirmed one. ")
+
 GBP_DECODER_TEXT = {
     "UK_CPI": {
         "TRAP_BULL": ("UK SERVICES CPI DIVERGENCE TRAP (HEADLINE MISS, SERVICES BEAT)",
@@ -1553,11 +1586,16 @@ GBP_DECODER_TEXT = {
     "UK_JOBS": {
         "TRAP_BULL": ("UK WAGE DIVERGENCE TRAP (JOBS MISS, WAGES BEAT)",
             "Headline labour data was weak but 3M YoY wage growth beat, which is what the BoE watches. "
-            "GBP/USD: fade the initial dip and BUY after the 5-minute candle closes back above the pre-news level. "
-            "GBP/JPY: same plan. EUR/GBP: SELL a failed push higher."),
+            + UK_JOBS_TRAP_CAUTION +
+            "Do not buy the dip on the headline alone. Only if a 5-minute candle closes back above the pre-news level: "
+            "GBP/USD and GBP/JPY: BUY the reversal with a tight stop below the low of the dip; EUR/GBP: SELL a failed push higher. "
+            "If price does not reclaim that level, stand aside."),
         "TRAP_BEAR": ("UK STRONG-HEADLINE / WEAK-WAGE TRAP",
             "Headline labour data beat but wage growth missed, so BoE hawkishness is not supported. "
-            "GBP/USD and GBP/JPY: fade the initial rally and SELL a failed 5-minute breakout. EUR/GBP: BUY the first dip."),
+            + UK_JOBS_TRAP_CAUTION +
+            "Do not sell the rally on the headline alone. Only if a 5-minute candle closes back below the pre-news level: "
+            "GBP/USD and GBP/JPY: SELL the reversal with a tight stop above the high of the spike; EUR/GBP: BUY the first dip. "
+            "If price does not lose that level, stand aside."),
         "CLEAN_BULL": ("STRONG JOBS & WAGES — GBP BULLISH",
             "Labour market and wages both firm. BUY GBP/USD and GBP/JPY on the first 5-minute pullback; SELL EUR/GBP on bounces."),
         "CLEAN_BEAR": ("WEAK JOBS & WAGES — GBP BEARISH",
@@ -5493,7 +5531,7 @@ def index():
   // Runs entirely in this browser tab: the files are read here and never uploaded.
   // Price behaviour only: with no forecasts it cannot test the trap rule.
   // ==========================================================================
-  const STUDY_DATES = ["2023-12-12","2024-01-16","2024-02-13","2024-03-12","2024-04-16","2024-05-14","2024-06-11","2024-07-18","2024-08-13","2024-09-10","2024-10-15","2024-11-12","2024-12-17","2025-01-21","2025-02-18","2025-03-20","2025-04-15","2025-05-13","2025-06-10","2025-07-17","2025-08-12","2025-09-16","2025-10-14","2025-11-11","2025-12-16","2026-01-20","2026-02-17","2026-03-17","2026-04-21","2026-05-19","2026-06-16","2026-07-16","2026-08-18","2026-09-15","2026-10-20","2026-11-17"];
+  const STUDY_DATES = ["2023-12-12","2024-01-16","2024-02-13","2024-03-12","2024-04-16","2024-05-14","2024-06-11","2024-07-18","2024-08-13","2024-09-10","2024-10-15","2024-11-12","2024-12-17","2025-01-21","2025-02-18","2025-03-20","2025-04-15","2025-05-13","2025-06-10","2025-07-17","2025-08-12","2025-09-16","2025-10-14","2025-11-11","2025-12-16","2026-01-20","2026-02-17","2026-03-19","2026-04-21","2026-05-19","2026-06-18","2026-07-21","2026-08-18","2026-09-15","2026-10-20","2026-11-17"];
   const STUDY_PIP = { GBPUSD: 0.0001, GBPJPY: 0.01, EURGBP: 0.0001 };
   const STUDY_STOPS = [8, 12, 15, 20];
   const STUDY_R = [1, 1.5, 1.8];
