@@ -12,9 +12,10 @@ import logging
 import csv
 import io
 import threading
+from concurrent.futures import ThreadPoolExecutor
 from typing import Optional
 from collections import defaultdict, deque
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 import requests
 from fastapi import FastAPI, HTTPException, Depends, Request, Response
 from fastapi.responses import HTMLResponse
@@ -49,6 +50,8 @@ app = FastAPI(
 
 ADMIN_EMAIL = os.getenv("ADMIN_EMAIL", "admin@amgroup.com").strip().lower()
 FRED_API_KEY = os.getenv("FRED_API_KEY", "").strip()
+TWELVE_DATA_API_KEY = os.getenv("TWELVE_DATA_API_KEY", "").strip()
+FINNHUB_API_KEY = os.getenv("FINNHUB_API_KEY", "").strip()
 RAW_DB_URL = os.getenv("DATABASE_URL", "").strip()
 REQUIRE_POSTGRES = os.getenv("REQUIRE_POSTGRES", "0").strip() == "1"
 DB_POOL_MAX = max(_env_int("DB_POOL_MAX", 5), 1)
@@ -692,6 +695,94 @@ def fetch_wti_oil_pct():
         return round(((gas_vals[0] - gas_vals[4]) / gas_vals[4]) * 100.0, 2)
     return 0.0
 
+_AUTOFETCH_PROVIDER_CACHE = {}
+_AUTOFETCH_PROVIDER_CACHE_LOCK = threading.Lock()
+_AUTOFETCH_PROVIDER_TTL_SECONDS = 900
+
+def _cached_autofetch_provider(name: str, fetch):
+    with _AUTOFETCH_PROVIDER_CACHE_LOCK:
+        hit = _AUTOFETCH_PROVIDER_CACHE.get(name)
+        if hit and time.time() - hit[0] < _AUTOFETCH_PROVIDER_TTL_SECONDS:
+            return hit[1]
+    try:
+        value = fetch()
+    except (requests.RequestException, ValueError, TypeError, KeyError) as e:
+        log.warning("%s autofetch provider unavailable: %s", name, _first_line(e))
+        return None
+    with _AUTOFETCH_PROVIDER_CACHE_LOCK:
+        _AUTOFETCH_PROVIDER_CACHE[name] = (time.time(), value)
+    return value
+
+def _fetch_twelve_data_atr():
+    response = requests.get(
+        "https://api.twelvedata.com/atr",
+        params={
+            "symbol": "EUR/USD",
+            "interval": "15min",
+            "time_period": 14,
+            "apikey": TWELVE_DATA_API_KEY,
+        },
+        timeout=4,
+    )
+    response.raise_for_status()
+    payload = response.json()
+    if not isinstance(payload, dict) or payload.get("status") == "error":
+        raise ValueError("Twelve Data returned an invalid ATR response")
+    values = payload.get("values", [])
+    if not isinstance(values, list):
+        raise ValueError("Twelve Data returned an invalid ATR series")
+    if not values:
+        raise ValueError("Twelve Data returned no ATR values")
+    atr = float(values[0]["atr"])
+    if not math.isfinite(atr):
+        raise ValueError("Twelve Data returned a non-finite ATR")
+    return {
+        "symbol": "EUR/USD",
+        "interval": "15min",
+        "period": 14,
+        "atr_15m_pips": round(atr / 0.0001, 2),
+    }
+
+def _fetch_finnhub_calendar_surprises():
+    today = datetime.now(timezone.utc).date()
+    response = requests.get(
+        "https://finnhub.io/api/v1/calendar/economic",
+        params={
+            "from": (today - timedelta(days=7)).isoformat(),
+            "to": today.isoformat(),
+            "token": FINNHUB_API_KEY,
+        },
+        timeout=4,
+    )
+    response.raise_for_status()
+    payload = response.json()
+    if not isinstance(payload, dict) or "error" in payload:
+        raise ValueError("Finnhub returned an invalid economic calendar")
+    items = payload.get("economicCalendar", [])
+    if not isinstance(items, list):
+        raise ValueError("Finnhub returned an invalid economic calendar")
+    surprises = []
+    for item in items:
+        try:
+            actual = float(item["actual"])
+            estimate = float(item["estimate"])
+        except (KeyError, TypeError, ValueError):
+            continue
+        if not math.isfinite(actual) or not math.isfinite(estimate):
+            continue
+        surprises.append({
+            "date": item.get("time", ""),
+            "country": item.get("country", ""),
+            "event": item.get("event", ""),
+            "impact": item.get("impact"),
+            "actual": actual,
+            "estimate": estimate,
+            "previous": item.get("prev"),
+            "unit": item.get("unit", ""),
+            "surprise": round(actual - estimate, 4),
+        })
+    return sorted(surprises, key=lambda event: event["date"], reverse=True)[:20]
+
 @app.get("/api/autofetch")
 def autofetch_data(user: str = Depends(require_admin)):
     icsa_vals = fetch_fred_obs("ICSA", 6)
@@ -708,13 +799,33 @@ def autofetch_data(user: str = Depends(require_admin)):
     eu_gas_pct = round(((eu_gas[0] - eu_gas[1]) / eu_gas[1]) * 100.0, 2) if len(eu_gas) >= 2 and eu_gas[1] != 0 else brent_pct
     eur_energy_pct = round((eu_gas_pct * 0.6) + (brent_pct * 0.4), 2)
 
+    atr_data = None
+    calendar_surprises = None
+    provider_futures = {}
+    if TWELVE_DATA_API_KEY or FINNHUB_API_KEY:
+        with ThreadPoolExecutor(max_workers=2) as executor:
+            if TWELVE_DATA_API_KEY:
+                provider_futures["atr"] = executor.submit(
+                    _cached_autofetch_provider, "twelve_data_atr", _fetch_twelve_data_atr
+                )
+            if FINNHUB_API_KEY:
+                provider_futures["calendar"] = executor.submit(
+                    _cached_autofetch_provider, "finnhub_calendar", _fetch_finnhub_calendar_surprises
+                )
+            if "atr" in provider_futures:
+                atr_data = provider_futures["atr"].result()
+            if "calendar" in provider_futures:
+                calendar_surprises = provider_futures["calendar"].result()
+
     source_note = "Live Federal Reserve (FRED API) & WTI Crude Feed" if FRED_API_KEY else "Live Federal Reserve Public CSV & WTI Crude Feed"
     return {
         "source": source_note,
         "nfp": {"icsa_change_k": icsa_delta, "ccsa_change_k": ccsa_delta},
         "cpi": {"gas_oil_pct_change": oil_pct},
         "gbp": {"uk_gas_petrol_pct": brent_pct},
-        "eur": {"ttf_gas_brent_pct": eur_energy_pct}
+        "eur": {"ttf_gas_brent_pct": eur_energy_pct},
+        "market_data": {"twelve_data_atr": atr_data},
+        "calendar": {"finnhub_surprises": calendar_surprises or []},
     }
 
 @app.post("/api/predict-nfp")
@@ -773,24 +884,11 @@ def predict_nfp(data: NFPInput, user: str = Depends(require_admin)):
         {"pair": "EUR/USD",        "base": 72,  "inv": True,  "note": "Cleanest trend continuation after 5m candle", "measured": MEASURED_15M[("US_NFP", "EUR/USD")]},
         {"pair": "NAS100",         "base": 140, "inv": True,  "note": "Rate-sensitive; hot jobs/yields pressure tech equities"}
     ]
-    impacts = []
-    for a in assets:
-        mid = round(a["base"] * mult)
-        if bias == "NEUTRAL":
-            direction = "NO-TRADE / LOW EDGE"
-            rng = f"±{max(15, mid - 10)} pips (Chop)"
-        elif bias == "HOTTER":
-            direction = "BEARISH (SELL)" if a["inv"] else "BULLISH (BUY)"
-            rng = f"{max(25, mid - 15)} – {mid + 20} pips"
-        else:
-            direction = "BULLISH (BUY)" if a["inv"] else "BEARISH (SELL)"
-            rng = f"{max(25, mid - 15)} – {mid + 20} pips"
-        note = a["note"]
-        if a.get("measured"):
-            rng = _measured_range(a["measured"], mult) + (" (Chop)" if bias == "NEUTRAL" else "")
-            note = _measured_note(a)
-        impacts.append({"pair": a["pair"], "direction": direction, "range": rng, "note": note})
-
+    bias_dir = 1 if bias == "HOTTER" else -1 if bias == "COOLER" else 0
+    impacts = _spike_rows(
+        assets, bias_dir, mult, "NO-TRADE / LOW EDGE",
+        score=edge, max_score=100, neutral_chop=True
+    )
     return {"score": edge, "bias": bias, "tier": tier, "confidence": confidence, "summary": summary, "pairs": impacts}
 
 @app.post("/api/predict-cpi")
@@ -835,16 +933,10 @@ def predict_cpi(data: CPIInput, user: str = Depends(require_admin)):
         {"pair": "EUR/USD",        "base": 75,  "inv": True,  "note": "Strong directional follow-through if Core aligns"},
         {"pair": "GBP/USD",        "base": 80,  "inv": True,  "note": "High volatility; wait 2 minutes for spread normalization"}
     ]
-    impacts = []
-    for p in pairs:
-        mid = round(p["base"] * mult)
-        direction = "WHIPSAW / TWO-WAY"
-        if bias == "HOTTER":
-            direction = "BEARISH (SELL)" if p["inv"] else "BULLISH (BUY)"
-        elif bias == "COOLER":
-            direction = "BULLISH (BUY)" if p["inv"] else "BEARISH (SELL)"
-        impacts.append({"pair": p["pair"], "direction": direction, "range": f"{max(20, mid-12)} – {mid+15} pips", "note": p["note"]})
-
+    bias_dir = 1 if bias == "HOTTER" else -1 if bias == "COOLER" else 0
+    impacts = _spike_rows(
+        pairs, bias_dir, mult, "WHIPSAW / TWO-WAY", score=score, max_score=100
+    )
     return {"score": score, "bias": bias, "tier": tier, "confidence": confidence, "summary": summary, "pairs": impacts}
 
 @app.post("/api/decode-nfp")
@@ -943,6 +1035,21 @@ MEASURED_15M = {
     ("US_FOMC", "EUR/USD"): {"q25": 23.2, "med": 31.8, "q75": 41.7, "q90": 60.2, "n": 26},
 }
 
+BROKER_TRADE_BASELINES = {
+    "XAU/USD": {"tp": 45, "sl": 28, "net_pips_per_month": 94.9},
+    "USD/JPY": {"tp": 15, "sl": 9, "net_pips_per_month": 18.3},
+    "EUR/USD": {"tp": 13, "sl": 8, "net_pips_per_month": 18.6},
+    "GBP/USD": {"tp": 14, "sl": 9, "net_pips_per_month": 13.1},
+    "GBP/CAD": {"tp": 18, "sl": 11, "net_pips_per_month": 10.1},
+    "GBP/JPY": {"tp": 18, "sl": 11, "net_pips_per_month": 2.7},
+    "GBP/AUD": {"tp": 17, "sl": 10, "net_pips_per_month": 7.1},
+    "EUR/AUD": {"tp": 15, "sl": 9, "net_pips_per_month": 7.4},
+    "CAD/JPY": {"tp": 15, "sl": 9, "net_pips_per_month": 9.0},
+    "EUR/JPY": {"tp": 15, "sl": 9, "net_pips_per_month": 5.6},
+    "USD/CAD": {"tp": 13, "sl": 8, "net_pips_per_month": 3.4},
+    "EUR/CAD": {"tp": 15, "sl": 9, "net_pips_per_month": 2.2},
+}
+
 def _measured_range(m, mult):
     """Typical signal: the middle half of past releases. Strong signal (mult 1.2 or more): median up to the 90th percentile."""
     lo, hi = (m["med"], m["q90"]) if mult >= 1.2 else (m["q25"], m["q75"])
@@ -952,10 +1059,25 @@ def _measured_note(a):
     m = a["measured"]
     return f"{a['note']} (measured: median 15m range {m['med']:g} pips over {m['n']} releases)"
 
-def _spike_rows(assets, bias_dir, mult, neutral_label="WHIPSAW / TWO-WAY"):
+def _spike_rows(
+    assets, bias_dir, mult, neutral_label="WHIPSAW / TWO-WAY",
+    score=0, max_score=100, neutral_chop=False,
+):
     """bias_dir: +1 = USD bullish, -1 = USD bearish, 0 = no edge."""
+    signal_strength = min(100, round((abs(score) / max_score) * 100)) if max_score > 0 else 0
+    if signal_strength >= 80:
+        tp_mult, sl_mult = 1.4, 0.75
+    elif signal_strength >= 60:
+        tp_mult, sl_mult = 1.2, 0.85
+    else:
+        tp_mult, sl_mult = 1.0, 1.0
     rows = []
     for a in assets:
+        pair = a["pair"].replace(" (Gold)", "")
+        baseline = BROKER_TRADE_BASELINES.get(pair)
+        # Only audited baseline pairs receive trade projections.
+        if not baseline:
+            continue
         mid = round(a["base"] * mult)
         if bias_dir == 0:
             direction = neutral_label
@@ -963,12 +1085,35 @@ def _spike_rows(assets, bias_dir, mult, neutral_label="WHIPSAW / TWO-WAY"):
             direction = "BEARISH (SELL)" if a["inv"] else "BULLISH (BUY)"
         else:
             direction = "BULLISH (BUY)" if a["inv"] else "BEARISH (SELL)"
+        tp_pips = sl_pips = rr_ratio = None
         if a.get("measured"):
-            rows.append({"pair": a["pair"], "direction": direction,
-                         "range": _measured_range(a["measured"], mult), "note": _measured_note(a)})
+            legacy_range = _measured_range(a["measured"], mult)
+            if bias_dir == 0 and neutral_chop:
+                legacy_range += " (Chop)"
+        elif bias_dir == 0 and neutral_chop:
+            legacy_range = f"±{max(15, mid - 10)} pips (Chop)"
         else:
-            rows.append({"pair": a["pair"], "direction": direction,
-                         "range": f"{max(20, mid - 12)} – {mid + 15} pips", "note": a["note"]})
+            legacy_range = f"{max(20, mid - 12)} – {mid + 15} pips"
+        note = _measured_note(a) if a.get("measured") else a["note"]
+        row_range = legacy_range
+        if bias_dir != 0:
+            tp_pips = math.floor(baseline["tp"] * tp_mult + 0.5)
+            sl_pips = math.floor(baseline["sl"] * sl_mult + 0.5)
+            rr_ratio = math.floor((tp_pips / sl_pips) * 10 + 0.5) / 10
+            row_range = f"TP: +{tp_pips}p | SL: -{sl_pips}p (1:{rr_ratio:.1f} R:R)"
+        rows.append({
+            "pair": a["pair"],
+            "direction": direction,
+            "range": row_range,
+            "note": note,
+            "signal_strength_pct": signal_strength,
+            "base_tp_pips": baseline["tp"],
+            "base_sl_pips": baseline["sl"],
+            "baseline_net_pips_per_month": baseline["net_pips_per_month"],
+            "tp_pips": tp_pips,
+            "sl_pips": sl_pips,
+            "rr_ratio": rr_ratio,
+        })
     return rows
 
 # ---------------------------------------------------------------------------
@@ -1058,7 +1203,8 @@ def predict_ppi(data: PPIInput, user: str = Depends(require_admin)):
     ]
     return {"score": score, "bias": bias, "verdict": verdict, "tier": tier, "buffer": buffer,
             "buffer_reason": buffer_reason, "margin_offset_applied": margin_offset,
-            "summary": summary, "pairs": _spike_rows(assets, bias_dir, mult)}
+            "summary": summary,
+            "pairs": _spike_rows(assets, bias_dir, mult, score=score, max_score=100)}
 
 @app.post("/api/decode-ppi")
 def decode_ppi(d: DecodePPIReq, user: str = Depends(current_user)):
@@ -1180,7 +1326,9 @@ def predict_fomc(data: FOMCPreInput, user: str = Depends(require_admin)):
     ]
     return {"score": score, "bias": bias, "verdict": verdict, "tier": tier, "gate": gate,
             "crowded": crowded, "reversal_risk": reversal_risk, "summary": summary,
-            "pairs": _spike_rows(assets, bias_dir, mult, neutral_label="NO-TRADE / INLINE HOLD")}
+            "pairs": _spike_rows(
+                assets, bias_dir, mult, neutral_label="NO-TRADE / INLINE HOLD", score=score, max_score=100
+            )}
 
 @app.post("/api/decode-fomc")
 def decode_fomc(d: DecodeFOMCReq, user: str = Depends(current_user)):
@@ -1358,7 +1506,9 @@ def _v2_payload(score, buffer, reason, bias, verdict, tier, summary, assets, bia
     out = {"score": score, "bias": bias, "verdict": verdict, "tier": tier,
            "confidence": min(85, round(50 + abs(score) * 0.44)),
            "buffer": buffer, "buffer_reason": reason, "summary": summary,
-           "pairs": _spike_rows(assets, bias_dir, mult, "NO-TRADE / LOW EDGE")}
+           "pairs": _spike_rows(
+               assets, bias_dir, mult, "NO-TRADE / LOW EDGE", score=score, max_score=100
+           )}
     if extra:
         out.update(extra)
     return out
@@ -1535,7 +1685,9 @@ def _v3_engine(d) -> dict:
         "verdict": verdict, "verdict_code": vcode, "pos_count": pos_count, "neg_count": neg_count,
         "breakdown": [{"key": k, "label": V3_LABELS[k], "score": round(s[k], 2), "weight": V3_WEIGHTS[k],
                        "contribution": round(s[k] * V3_WEIGHTS[k], 4)} for k in V3_WEIGHTS],
-        "pairs": _spike_rows(assets, bias_dir, mult, "NO-TRADE / LOW EDGE"),
+        "pairs": _spike_rows(
+            assets, bias_dir, mult, "NO-TRADE / LOW EDGE", score=round(composite, 1), max_score=100
+        ),
         # same shape as the other modules, so publishing to clients and the ledger work unchanged
         "bias": bias, "tier": rule, "score": round(composite, 1), "buffer": gate,
         "confidence": min(85, round(50 + abs(composite) * 0.44)), "summary": summary,
@@ -1732,7 +1884,9 @@ def predict_eur_cpi(data: EUR_CPIInput, user: str = Depends(require_admin)):
         "surprise_delta": round(delta, 4), "coverage_pct": coverage,
         "inputs": {"DE": de, "FR": fr, "IT": it, "ES": es, "NL": nl, "BE": be},
         "flags": {"insufficient_edge": flag_a, "rounding_cliff": flag_b, "core_divergence": flag_c},
-        "pairs": _spike_rows(assets, bias_dir, mult, "DO NOT TRADE"),
+        "pairs": _spike_rows(
+            assets, bias_dir, mult, "DO NOT TRADE", score=round(delta, 2), max_score=0.25
+        ),
     }
 
 @app.post("/api/predict-eur-pmi")
@@ -1810,11 +1964,313 @@ def decode_eur(d: DecodeEURReq, user: str = Depends(current_user)):
     return {"verdict": verdict, "plan": plan}
 
 # ---------------------------------------------------------------------------
+# Standardized macro catalysts. Component scores are signed values in [-1, 1].
+# ---------------------------------------------------------------------------
+CATALYSTS = {
+    "USD_PCE": {
+        "currency": "USD", "title": "US Core PCE Price Index",
+        "proxy": {"core_cpi_surprise": 0.55, "core_ppi_surprise": 0.30, "cleveland_fed_nowcast": 0.15},
+        "decoder": {"weights": {"core_mom": 0.60, "core_yoy": 0.25, "personal_spending": 0.15}, "trap": "pce"},
+        "assets": [
+            {"pair": "XAU/USD (Gold)", "inv": True, "base": 100, "note": "USD shock; confirm the T+1m candle close."},
+            {"pair": "USD/JPY", "inv": False, "base": 100, "note": "USD shock; confirm the T+1m candle close."},
+            {"pair": "GBP/USD", "inv": True, "base": 100, "note": "USD shock; confirm the T+1m candle close."},
+            {"pair": "EUR/USD", "inv": True, "base": 100, "note": "USD shock; confirm the T+1m candle close."},
+        ],
+    },
+    "USD_ISM_SRV": {
+        "currency": "USD", "title": "US ISM Services PMI",
+        "proxy": {"sp_flash_services": 0.55, "adp_employment": 0.25, "ism_mfg_prices": 0.20},
+        "decoder": {"weights": {"headline": 0.45, "prices_paid": 0.35, "employment": 0.20}, "trap": "ism_services"},
+        "assets": [
+            {"pair": "XAU/USD (Gold)", "inv": True, "base": 100, "note": "USD shock; confirm the T+1m candle close."},
+            {"pair": "USD/JPY", "inv": False, "base": 100, "note": "USD shock; confirm the T+1m candle close."},
+            {"pair": "GBP/USD", "inv": True, "base": 100, "note": "USD shock; confirm the T+1m candle close."},
+            {"pair": "EUR/USD", "inv": True, "base": 100, "note": "USD shock; confirm the T+1m candle close."},
+        ],
+    },
+    "EUR_ECB": {
+        "currency": "EUR", "title": "ECB Rate Decision & Press Conf",
+        "proxy": {"ez_core_flash_cpi": 0.40, "ez_composite_pmi": 0.35, "ez_wage_growth": 0.25},
+        "decoder": {"weights": {"statement_tone": 1 / 3, "inflation_forecast": 1 / 3}, "trap": "ecb"},
+        "assets": [
+            {"pair": "EUR/JPY", "inv": False, "base": 100, "note": "EUR shock; confirm the T+1m candle close."},
+            {"pair": "EUR/USD", "inv": False, "base": 100, "note": "EUR shock; confirm the T+1m candle close."},
+            {"pair": "EUR/AUD", "inv": False, "base": 100, "note": "EUR shock; confirm the T+1m candle close."},
+        ],
+    },
+    "EUR_DE_CPI": {
+        "currency": "EUR", "title": "German CPI Preliminary",
+        "proxy": {"nrw_cpi": 0.40, "bavaria_cpi": 0.30, "hesse_saxony_cpi": 0.30},
+        "decoder": {"weights": {"hicp_yoy": 0.60, "cpi_mom": 0.40}, "trap": "de_cpi"},
+        "assets": [
+            {"pair": "EUR/JPY", "inv": False, "base": 100, "note": "EUR shock; confirm the T+1m candle close."},
+            {"pair": "EUR/USD", "inv": False, "base": 100, "note": "EUR shock; confirm the T+1m candle close."},
+            {"pair": "EUR/AUD", "inv": False, "base": 100, "note": "EUR shock; confirm the T+1m candle close."},
+        ],
+    },
+    "EUR_ZEW": {
+        "currency": "EUR", "title": "German ZEW Economic Sentiment",
+        "proxy": {"dax40_3wk_trend": 0.45, "sentix_change": 0.35, "eurusd_30d_trend": 0.20},
+        "decoder": {"weights": {"expectations": 0.70, "current_conditions": 0.30}, "trap": "zew"},
+        "assets": [
+            {"pair": "EUR/JPY", "inv": False, "base": 100, "note": "EUR shock; confirm the T+1m candle close."},
+            {"pair": "EUR/USD", "inv": False, "base": 100, "note": "EUR shock; confirm the T+1m candle close."},
+            {"pair": "EUR/AUD", "inv": False, "base": 100, "note": "EUR shock; confirm the T+1m candle close."},
+        ],
+    },
+    "CAD_BOC": {
+        "currency": "CAD", "title": "BoC Rate Decision",
+        "proxy": {"cad_cpi_trim_median": 0.40, "cad_unemployment_delta": 0.35, "ois_pricing_gap": 0.25},
+        "decoder": {"weights": {"guidance": 0.5}, "trap": "boc"},
+        "assets": [
+            {"pair": "GBP/CAD", "inv": True, "base": 100, "note": "CAD shock; confirm the T+1m candle close."},
+            {"pair": "CAD/JPY", "inv": False, "base": 100, "note": "CAD shock; confirm the T+1m candle close."},
+            {"pair": "USD/CAD", "inv": True, "base": 100, "note": "CAD shock; confirm the T+1m candle close."},
+            {"pair": "EUR/CAD", "inv": True, "base": 100, "note": "CAD shock; confirm the T+1m candle close."},
+        ],
+    },
+    "CAD_CPI": {
+        "currency": "CAD", "title": "Canadian CPI Median & Trim",
+        "proxy": {"ivey_pmi_prices": 0.35, "cfib_price_plans": 0.30, "wti_crude_mom": 0.20, "us_cpi_spillover": 0.15},
+        "decoder": {"weights": {"trim": 0.40, "median": 0.40, "headline": 0.20}, "trap": "cad_cpi"},
+        "assets": [
+            {"pair": "GBP/CAD", "inv": True, "base": 100, "note": "CAD shock; confirm the T+1m candle close."},
+            {"pair": "CAD/JPY", "inv": False, "base": 100, "note": "CAD shock; confirm the T+1m candle close."},
+            {"pair": "USD/CAD", "inv": True, "base": 100, "note": "CAD shock; confirm the T+1m candle close."},
+            {"pair": "EUR/CAD", "inv": True, "base": 100, "note": "CAD shock; confirm the T+1m candle close."},
+        ],
+    },
+    "CAD_JOBS": {
+        "currency": "CAD", "title": "Canadian Employment Change",
+        "proxy": {"ivey_pmi_employment": 0.40, "cfib_hiring_plans": 0.35, "us_nfp_claims": 0.25},
+        "decoder": {"weights": {"fulltime_jobs": 0.50, "total_jobs": 0.30, "unemployment_rate": 0.20}, "trap": "cad_jobs"},
+        "assets": [
+            {"pair": "GBP/CAD", "inv": True, "base": 100, "note": "CAD shock; confirm the T+1m candle close."},
+            {"pair": "CAD/JPY", "inv": False, "base": 100, "note": "CAD shock; confirm the T+1m candle close."},
+            {"pair": "USD/CAD", "inv": True, "base": 100, "note": "CAD shock; confirm the T+1m candle close."},
+            {"pair": "EUR/CAD", "inv": True, "base": 100, "note": "CAD shock; confirm the T+1m candle close."},
+        ],
+    },
+    "CAD_RETAIL": {
+        "currency": "CAD", "title": "Canadian Monthly Retail Sales",
+        "proxy": {"statcan_flash_advance": 0.50, "card_spending": 0.30, "cad_wages": 0.20},
+        "decoder": {"weights": {"ex_autos_core": 0.65, "next_month_flash": 0.35}, "trap": "cad_retail"},
+        "assets": [
+            {"pair": "GBP/CAD", "inv": True, "base": 100, "note": "CAD shock; confirm the T+1m candle close."},
+            {"pair": "CAD/JPY", "inv": False, "base": 100, "note": "CAD shock; confirm the T+1m candle close."},
+            {"pair": "USD/CAD", "inv": True, "base": 100, "note": "CAD shock; confirm the T+1m candle close."},
+            {"pair": "EUR/CAD", "inv": True, "base": 100, "note": "CAD shock; confirm the T+1m candle close."},
+        ],
+    },
+    "CAD_OIL": {
+        "currency": "CAD", "title": "Crude Oil / OPEC+ Supply Shocks",
+        "proxy": {"api_inventory_surprise": 0.45, "opec_delegate_bias": 0.35, "wti_trend": 0.20},
+        "decoder": {"weights": {}, "trap": "oil"},
+        "assets": [
+            {"pair": "GBP/CAD", "inv": True, "base": 100, "note": "CAD shock; confirm the T+1m candle close."},
+            {"pair": "CAD/JPY", "inv": False, "base": 100, "note": "CAD shock; confirm the T+1m candle close."},
+            {"pair": "USD/CAD", "inv": True, "base": 100, "note": "CAD shock; confirm the T+1m candle close."},
+            {"pair": "EUR/CAD", "inv": True, "base": 100, "note": "CAD shock; confirm the T+1m candle close."},
+        ],
+    },
+    "AUD_RBA": {
+        "currency": "AUD", "title": "RBA Rate Decision",
+        "proxy": {"aud_trimmed_mean_cpi": 0.45, "aud_unemployment_gap": 0.35, "asx_cash_futures": 0.20},
+        "decoder": {"weights": {"statement_tone": 0.5}, "trap": "rba"},
+        "assets": [
+            {"pair": "GBP/AUD", "inv": True, "base": 100, "note": "AUD shock; confirm the T+1m candle close."},
+            {"pair": "EUR/AUD", "inv": True, "base": 100, "note": "AUD shock; confirm the T+1m candle close."},
+        ],
+    },
+    "AUD_CPI": {
+        "currency": "AUD", "title": "Australian CPI Trimmed Mean",
+        "proxy": {"mi_inflation_gauge": 0.40, "nab_purchase_costs": 0.35, "energy_rebate_filter": 0.25},
+        "decoder": {"weights": {"trimmed_mean": 0.70, "headline": 0.30}, "trap": "aud_cpi"},
+        "assets": [
+            {"pair": "GBP/AUD", "inv": True, "base": 100, "note": "AUD shock; confirm the T+1m candle close."},
+            {"pair": "EUR/AUD", "inv": True, "base": 100, "note": "AUD shock; confirm the T+1m candle close."},
+        ],
+    },
+    "AUD_JOBS": {
+        "currency": "AUD", "title": "Australian Employment Change",
+        "proxy": {"nab_employment_index": 0.40, "anz_job_ads": 0.35, "judo_flash_pmi_jobs": 0.25},
+        "decoder": {"weights": {"unemployment_rate": 0.60, "employment_change": 0.40}, "trap": "aud_jobs"},
+        "assets": [
+            {"pair": "GBP/AUD", "inv": True, "base": 100, "note": "AUD shock; confirm the T+1m candle close."},
+            {"pair": "EUR/AUD", "inv": True, "base": 100, "note": "AUD shock; confirm the T+1m candle close."},
+        ],
+    },
+    "AUD_RETAIL": {
+        "currency": "AUD", "title": "Australian Monthly Retail Sales",
+        "proxy": {"cba_household_spending": 0.45, "westpac_sentiment": 0.35, "nab_retail_conditions": 0.20},
+        "decoder": {"weights": {"volume_discretionary": 0.65, "nominal_headline": 0.35}, "trap": "aud_retail"},
+        "assets": [
+            {"pair": "GBP/AUD", "inv": True, "base": 100, "note": "AUD shock; confirm the T+1m candle close."},
+            {"pair": "EUR/AUD", "inv": True, "base": 100, "note": "AUD shock; confirm the T+1m candle close."},
+        ],
+    },
+    "AUD_CHINA_PMI": {
+        "currency": "AUD", "title": "China Stimulus / Caixin PMI",
+        "proxy": {"nbs_official_pmi": 0.45, "iron_ore_5d_trend": 0.35, "pboc_yuan_fixing": 0.20},
+        "decoder": {"weights": {"caixin_pmi": 0.50, "usdcnh_reaction": 0.30, "iron_ore_reaction": 0.20}, "trap": "china"},
+        "assets": [
+            {"pair": "GBP/AUD", "inv": True, "base": 100, "note": "AUD shock; confirm the T+1m candle close."},
+            {"pair": "EUR/AUD", "inv": True, "base": 100, "note": "AUD shock; confirm the T+1m candle close."},
+        ],
+    },
+}
+
+def _catalyst_score(data: dict, key: str, module: str) -> float:
+    value = data.get(key)
+    if isinstance(value, bool) or not isinstance(value, (int, float)) or not math.isfinite(value) or not -1 <= value <= 1:
+        raise HTTPException(status_code=422, detail=f"'{key}' must be a finite standardized score between -1 and +1.")
+    return float(value)
+
+def _catalyst_raw(data: dict, key: str, module: str) -> float:
+    value = data.get(key)
+    if isinstance(value, bool) or not isinstance(value, (int, float)) or not math.isfinite(value):
+        raise HTTPException(status_code=422, detail=f"'{key}' must be a finite number.")
+    return float(value)
+
+def _catalyst_select(data: dict, key: str, options: tuple, module: str) -> str:
+    value = data.get(key)
+    if value not in options:
+        raise HTTPException(status_code=422, detail=f"'{key}' must be one of: {', '.join(options)}.")
+    return value
+
+def _catalyst_weighted_score(data: dict, weights: dict, module: str) -> float:
+    return round(sum(_catalyst_score(data, key, module) * weight for key, weight in weights.items()) * 100, 1)
+
+@app.post("/api/predict-catalyst/{event_id}")
+def predict_catalyst(event_id: str, data: dict, user: str = Depends(require_admin)):
+    module = event_id.strip().upper()
+    cfg = CATALYSTS.get(module)
+    if not cfg:
+        raise HTTPException(status_code=404, detail="Unknown macro catalyst.")
+    score = _catalyst_weighted_score(data, cfg["proxy"], module)
+    bias_dir = 1 if score >= 25 else -1 if score <= -25 else 0
+    bias = "HOTTER" if bias_dir > 0 else "COOLER" if bias_dir < 0 else "NEUTRAL"
+    strength = min(100, round(abs(score)))
+    tier = "MAX CONVICTION" if strength >= 80 else "STRONG" if strength >= 60 else "MODERATE" if strength >= 40 else "LOW EDGE"
+    increment_usage(user)
+    return {
+        "bias": bias, "score": score, "buffer": 25, "confidence": strength, "tier": tier,
+        "summary": f"{cfg['currency']} standardized proxy composite: {score:+.1f}/100. Directional gate: ±25.",
+        "pairs": _spike_rows(cfg["assets"], bias_dir, 1.0, score=score, max_score=100),
+    }
+
+@app.post("/api/decode-catalyst/{event_id}")
+def decode_catalyst(event_id: str, data: dict, user: str = Depends(require_admin)):
+    module = event_id.strip().upper()
+    cfg = CATALYSTS.get(module)
+    if not cfg:
+        raise HTTPException(status_code=404, detail="Unknown macro catalyst.")
+    cur = cfg["currency"]
+    dec = cfg["decoder"]
+    trap = ""
+    trap_plan = ""
+    if module in ("EUR_ECB", "CAD_BOC", "AUD_RBA"):
+        rate_bps = _catalyst_raw(data, "rate_bps", module)
+        tone_key = "guidance" if module == "CAD_BOC" else "statement_tone"
+        tone = _catalyst_score(data, tone_key, module)
+        rate_score = max(-1.0, min(1.0, rate_bps / 25))
+        score = round((rate_score + tone) * 50, 1)
+        opposite = (rate_bps > 0 and tone < 0) or (rate_bps < 0 and tone > 0)
+        if opposite and module in ("EUR_ECB", "CAD_BOC"):
+            trap = "DOVISH HIKE" if rate_bps > 0 else "HAWKISH CUT"
+            trap_plan = "Rate decision and guidance conflict. Treat the first move as a reversal risk and wait for the T+1m candle close."
+        if module == "EUR_ECB":
+            inflation = _catalyst_score(data, "inflation_forecast", module)
+            score = round((rate_score + tone + inflation) / 3 * 100, 1)
+    elif module == "CAD_OIL":
+        oil = _catalyst_select(data, "oil_surprise", ("1", "-1"), module)
+        held = _catalyst_select(data, "wti_breakout_held", ("YES", "NO"), module)
+        score = 100.0 * int(oil) if held == "YES" else 0.0
+    else:
+        score = _catalyst_weighted_score(data, dec["weights"], module)
+        if module == "USD_PCE":
+            core_mom_diff = _catalyst_raw(data, "core_mom_diff", module)
+            spending_diff = _catalyst_raw(data, "spending_diff", module)
+            if core_mom_diff == 0 and spending_diff >= 0.3:
+                trap, trap_plan = "GROWTH-ONLY FADE", "Core MoM was unchanged while spending rose at least 0.3. Fade the inflation impulse; treat the move as growth-only."
+        elif module == "USD_ISM_SRV":
+            new_orders = _catalyst_score(data, "new_orders", module)
+            headline = _catalyst_score(data, "headline", module)
+            employment = _catalyst_score(data, "employment", module)
+            if headline > 0 and new_orders < 0 and employment < 0:
+                trap, trap_plan = "SUPPLY-DISTORTION TRAP", "Headline strength conflicted with falling new orders and employment. Stand aside until price confirms."
+        elif module == "EUR_DE_CPI":
+            if abs(_catalyst_raw(data, "net_diff", module)) < 0.1:
+                trap, trap_plan = "PRICED-IN BY STATE CPIS", "The net surprise is under 0.1. State CPI releases appear priced in; avoid chasing the morning move."
+        elif module == "EUR_ZEW":
+            expectations = _catalyst_score(data, "expectations", module)
+            conditions = _catalyst_score(data, "current_conditions", module)
+            if expectations * conditions < 0 and min(abs(expectations), abs(conditions)) >= 0.5:
+                trap, trap_plan = "SPLIT SENTIMENT WHIPSAW", "Expectations and current conditions have large opposite signs. Wait for price confirmation."
+        elif module == "CAD_CPI":
+            trim, median, headline = (_catalyst_score(data, k, module) for k in ("trim", "median", "headline"))
+            gasoline_driven = _catalyst_select(data, "gasoline_driven_headline", ("YES", "NO"), module)
+            if headline > 0 and trim < 0 and median < 0 and gasoline_driven == "YES":
+                trap, trap_plan = "GASOLINE TRAP", "Headline beat while Trim and Median missed. Follow core inflation measures, not the gasoline-driven headline."
+        elif module == "CAD_JOBS":
+            fulltime, total = (_catalyst_score(data, k, module) for k in ("fulltime_jobs", "total_jobs"))
+            if total > 0 and fulltime < 0:
+                trap, trap_plan = "PART-TIME TRAP", "Total jobs beat while full-time jobs fell. Discount the headline employment beat."
+        elif module == "CAD_RETAIL":
+            headline = _catalyst_score(data, "headline", module)
+            ex_autos = _catalyst_score(data, "ex_autos_core", module)
+            next_month = _catalyst_score(data, "next_month_flash", module)
+            if headline > 0 and (ex_autos < 0 or next_month < 0):
+                trap, trap_plan = "RETAIL QUALITY TRAP", "Headline beat while core or next-month flash was negative. Wait for confirmation rather than trading the headline."
+        elif module == "AUD_CPI":
+            if _catalyst_select(data, "energy_rebate_distortion", ("YES", "NO"), module) == "YES":
+                trap, trap_plan = "ELECTRICITY SUBSIDY DISTORTION", "Ignore the distorted headline and follow the Trimmed Mean only."
+        elif module == "AUD_JOBS":
+            jobs_beat = _catalyst_select(data, "jobs_beat", ("YES", "NO"), module)
+            unemployment_rise = _catalyst_raw(data, "unemployment_rise_pct", module)
+            if jobs_beat == "YES" and unemployment_rise >= 0.2:
+                trap, trap_plan = "PARTICIPATION SPIKE TRAP", "Employment beat while unemployment rose by at least 0.2%. Treat the rise as a participation spike; avoid chasing the headline."
+        elif module == "AUD_RETAIL":
+            food = _catalyst_score(data, "food_inflation", module)
+            discretionary = _catalyst_score(data, "volume_discretionary", module)
+            if food > 0 and discretionary < 0:
+                trap, trap_plan = "FOOD-INFLATION TRAP", "Food inflation lifted the nominal headline while discretionary volume fell. Follow discretionary volume."
+        elif module == "AUD_CHINA_PMI":
+            caixin = _catalyst_score(data, "caixin_pmi", module)
+            usdcnh = _catalyst_score(data, "usdcnh_reaction", module)
+            iron_ore = _catalyst_score(data, "iron_ore_reaction", module)
+            if caixin > 0 and usdcnh <= 0 and iron_ore <= 0:
+                trap, trap_plan = "UNCONFIRMED CHINA SPIKE", "Caixin strength was not confirmed by USD/CNH or iron ore. Wait for both markets to confirm."
+    if trap:
+        verdict = f"{cur} TRAP — {trap}"
+        plan = trap_plan
+    elif score > 0:
+        verdict = f"{cur} BULLISH"
+        plan = f"Weighted decoder score: +{score:.1f}/100. Confirm direction at the T+1m candle close."
+    elif score < 0:
+        verdict = f"{cur} BEARISH"
+        plan = f"Weighted decoder score: {score:.1f}/100. Confirm direction at the T+1m candle close."
+    else:
+        verdict = "STAND ASIDE — INLINE / NO EDGE"
+        plan = ("The WTI T+5m breakout did not hold. Do not trade the inventory or OPEC headline direction."
+                if module == "CAD_OIL" and data.get("wti_breakout_held") == "NO"
+                else "Decoded components are neutral. Do not force a directional trade.")
+    increment_usage(user)
+    return {"verdict": verdict, "plan": plan, "score": score}
+
+# ---------------------------------------------------------------------------
 # Next-event queue: the admin schedules signals, clients only see what is next
 # (stored in site_settings under setting_key = "active_calendar_events")
 # ---------------------------------------------------------------------------
 EVENTS_KEY = "active_calendar_events"
-EVENT_MODULES = {"USD": ("NFP", "CPI", "PPI", "FOMC"), "GBP": ("CPI", "JOBS"), "EUR": ("CPI", "PMI")}
+EVENT_MODULES = {
+    "USD": ("NFP", "CPI", "PPI", "FOMC", "PCE", "ISM_SRV"),
+    "GBP": ("CPI", "JOBS"),
+    "EUR": ("CPI", "PMI", "ECB", "DE_CPI", "ZEW"),
+    "CAD": ("BOC", "CPI", "JOBS", "RETAIL", "OIL"),
+    "AUD": ("RBA", "CPI", "JOBS", "RETAIL", "CHINA_PMI"),
+}
 EVENT_ID_RE = re.compile(r"^[A-Za-z0-9_-]{3,64}$")
 EVENT_WINDOW_SECONDS = 2 * 3600       # keep an event visible this long after its release
 EVENT_ARCHIVE_SECONDS = 7 * 86400     # events older than this are dropped when the admin next publishes
@@ -1845,9 +2301,10 @@ def _parse_release(text: str) -> datetime:
 
 def _event_module(event_id: str, currency: str) -> str:
     parts = event_id.split("_")
-    if len(parts) < 2 or parts[0].upper() != currency or parts[1].upper() not in EVENT_MODULES[currency]:
+    module = "_".join(parts[1:]).upper() if len(parts) >= 2 else ""
+    if not module or parts[0].upper() != currency or module not in EVENT_MODULES[currency]:
         raise HTTPException(status_code=422, detail=f"'event_id' must start with {currency}_ followed by one of: {', '.join(EVENT_MODULES[currency])} (e.g. {currency}_{EVENT_MODULES[currency][0]}).")
-    return parts[1].upper()
+    return module
 
 def _read_events(cur, ph) -> dict:
     cur.execute(f"SELECT setting_value FROM site_settings WHERE setting_key = {ph}", (EVENTS_KEY,))
@@ -1877,7 +2334,7 @@ def _write_events(conn, cur, events: dict):
 def publish_event(req: PublishEventReq, admin: str = Depends(require_admin)):
     currency = req.currency.strip().upper()
     if currency not in EVENT_MODULES:
-        raise HTTPException(status_code=422, detail="'currency' must be USD, GBP or EUR.")
+        raise HTTPException(status_code=422, detail="'currency' must be USD, GBP, EUR, CAD or AUD.")
     event_id = req.event_id.strip()
     if not EVENT_ID_RE.match(event_id):
         raise HTTPException(status_code=422, detail="'event_id' may only use letters, numbers, _ and - (3 to 64 characters).")
@@ -2591,8 +3048,8 @@ REL_LEDGER_KEY = "release_ledger"
 REL_LEDGER_MAX_ROWS = 3000
 REL_LEDGER_MAX_CHARS = 3_000_000
 REL_RESULTS = ("HIT", "MISS", "TRAP", "INLINE", "NO CALL")
-BULL_WORDS = ("USD BULLISH", "USD SURGE", "HAWKISH BREAKOUT", "GBP BULLISH", "EUR BULLISH", "BULLISH EUR")
-BEAR_WORDS = ("USD BEARISH", "USD DROP", "DOVISH RALLY", "GBP BEARISH", "EUR BEARISH", "BEARISH EUR")
+BULL_WORDS = ("USD BULLISH", "USD SURGE", "HAWKISH BREAKOUT", "GBP BULLISH", "EUR BULLISH", "BULLISH EUR", "CAD BULLISH", "AUD BULLISH")
+BEAR_WORDS = ("USD BEARISH", "USD DROP", "DOVISH RALLY", "GBP BEARISH", "EUR BEARISH", "BEARISH EUR", "CAD BEARISH", "AUD BEARISH")
 
 def _projected_dir(result):
     bias = str((result or {}).get("bias", "")).upper()
@@ -3360,7 +3817,11 @@ def index():
       <label>WhatsApp / Phone Number</label><input type="text" id="regPhone" placeholder="e.g. +254 712 345678" style="margin-bottom:0.75rem;" />
     </div>
     <label>Email Address</label><input type="email" id="authEmail" placeholder="you@example.com" style="margin-bottom:0.75rem;" />
-    <label>Password</label><input type="password" id="authPass" placeholder="••••••••" style="margin-bottom:1rem;" />
+    <label>Password</label>
+    <div style="position:relative;">
+      <input type="password" id="authPass" placeholder="••••••••" style="margin-bottom:1rem; padding-right:2.5rem;" />
+      <button type="button" aria-label="Show password" title="Show password" onclick="togglePasswordVisibility('authPass', this)" style="position:absolute; right:10px; top:50%; transform:translateY(-50%); color:var(--gold); background:transparent; border:0; padding:0; cursor:pointer;">👁</button>
+    </div>
     <p id="forgotRow" style="text-align:right; font-size:0.8rem; margin:-0.5rem 0 1rem 0;"><a href="#" style="color:var(--gold); font-weight:700;" onclick="showReset(); return false;">Forgot Password?</a></p>
     <button class="btn" style="width:100%;" onclick="submitAuth()" id="authSubmitBtn">Sign In to Terminal</button>
     <p id="authErr" style="color:var(--red); font-size:0.82rem; margin-top:0.6rem; text-align:center;"></p>
@@ -3375,7 +3836,11 @@ def index():
       <p style="font-size:0.82rem; color:var(--muted); margin-bottom:1rem; text-align:center;">Enter the email and WhatsApp number you registered with, then choose a new password.</p>
       <label>Registered Email</label><input type="email" id="resetEmail" placeholder="you@example.com" style="margin-bottom:0.75rem;" />
       <label>Registered WhatsApp Number</label><input type="text" id="resetPhone" placeholder="e.g. +254 712 345678" style="margin-bottom:0.75rem;" />
-      <label>New Password</label><input type="password" id="resetPass" placeholder="At least 8 characters" style="margin-bottom:1rem;" />
+      <label>New Password</label>
+      <div style="position:relative;">
+        <input type="password" id="resetPass" placeholder="At least 8 characters" style="margin-bottom:1rem; padding-right:2.5rem;" />
+        <button type="button" aria-label="Show password" title="Show password" onclick="togglePasswordVisibility('resetPass', this)" style="position:absolute; right:10px; top:50%; transform:translateY(-50%); color:var(--gold); background:transparent; border:0; padding:0; cursor:pointer;">👁</button>
+      </div>
       <button class="btn" style="width:100%;" onclick="submitReset()" id="resetBtn">Reset Password</button>
       <p id="resetErr" style="color:var(--red); font-size:0.82rem; margin-top:0.6rem; text-align:center;"></p>
       <p id="resetOk" style="color:var(--green); font-size:0.85rem; margin-top:0.6rem; text-align:center; font-weight:700;"></p>
@@ -3868,6 +4333,15 @@ def index():
     document.getElementById("authErr").innerText = "";
   }
 
+  function togglePasswordVisibility(inputId, button) {
+    const input = document.getElementById(inputId);
+    const showPassword = input.type === "password";
+    input.type = showPassword ? "text" : "password";
+    button.innerText = showPassword ? "🙈" : "👁";
+    button.setAttribute("aria-label", showPassword ? "Hide password" : "Show password");
+    button.title = showPassword ? "Hide password" : "Show password";
+  }
+
   async function submitReset() {
     const err = document.getElementById("resetErr");
     const ok = document.getElementById("resetOk");
@@ -4119,7 +4593,10 @@ def index():
   function pairRows(pairs) {
     return pairs.map(p => {
       const cls = p.direction.includes("BULLISH") ? "bull" : p.direction.includes("BEARISH") ? "bear" : "neut";
-      return `<tr><td><strong>${esc(p.pair)}</strong></td><td class="${cls}">${esc(p.direction)}</td><td>${esc(p.range)}</td><td style="color:var(--muted)">${esc(p.note)}</td></tr>`;
+      const tradePlan = p.tp_pips !== null && p.tp_pips !== undefined
+        ? `TP: +${esc(p.tp_pips)}p | SL: -${esc(p.sl_pips)}p (1:${Number(p.rr_ratio).toFixed(1)} R:R)`
+        : p.range;
+      return `<tr><td><strong>${esc(p.pair)}</strong></td><td class="${cls}">${esc(p.direction)}</td><td>${esc(tradePlan)}</td><td style="color:var(--muted)">${esc(p.note)}</td></tr>`;
     }).join("");
   }
 
@@ -4353,10 +4830,10 @@ def index():
 
 
   // ==========================================================================
-  // V2: GBP + EUR modules, release scheduling, admin queue, next-event client view
+  // Macro modules, release scheduling, admin queue, and next-event client view
   // ==========================================================================
-  const FLAG = { USD: "🇺🇸", GBP: "🇬🇧", EUR: "🇪🇺" };
-  const FILTER_LABEL = { ALL: "All", USD: "🇺🇸 USD", GBP: "🇬🇧 GBP", EUR: "🇪🇺 EUR" };
+  const FLAG = { USD: "🇺🇸", GBP: "🇬🇧", EUR: "🇪🇺", CAD: "🇨🇦", AUD: "🇦🇺" };
+  const FILTER_LABEL = { ALL: "All", USD: "🇺🇸 USD", GBP: "🇬🇧 GBP", EUR: "🇪🇺 EUR", CAD: "🇨🇦 CAD", AUD: "🇦🇺 AUD" };
 
   // prefix = element-id prefix, api = predictor endpoint
   const MODS = {
@@ -4465,12 +4942,71 @@ def index():
       labels: { up: "STRONGER EZ PMI (EUR BULLISH)", down: "WEAKER EZ PMI (EUR BEARISH)", flat: "NO-TRADE / LOW EDGE" }
     }
   };
+  const CATALYST_MOD_SPECS = {
+    USD_PCE: ["USD", "pce", "US Core PCE Price Index", [
+      ["core_cpi_surprise", "Core CPI Surprise", 55], ["core_ppi_surprise", "Core PPI Surprise", 30], ["cleveland_fed_nowcast", "Cleveland Fed Nowcast", 15]
+    ]],
+    USD_ISM_SRV: ["USD", "ismsrv", "US ISM Services PMI", [
+      ["sp_flash_services", "S&P Flash Services", 55], ["adp_employment", "ADP Employment", 25], ["ism_mfg_prices", "ISM Manufacturing Prices", 20]
+    ]],
+    EUR_ECB: ["EUR", "eurecb", "ECB Rate Decision & Press Conf", [
+      ["ez_core_flash_cpi", "Eurozone Core Flash CPI", 40], ["ez_composite_pmi", "Eurozone Composite PMI", 35], ["ez_wage_growth", "Eurozone Wage Growth", 25]
+    ]],
+    EUR_DE_CPI: ["EUR", "eurdecpi", "German CPI Preliminary", [
+      ["nrw_cpi", "NRW CPI", 40], ["bavaria_cpi", "Bavaria CPI", 30], ["hesse_saxony_cpi", "Hesse / Saxony CPI", 30]
+    ]],
+    EUR_ZEW: ["EUR", "eurzew", "German ZEW Economic Sentiment", [
+      ["dax40_3wk_trend", "DAX 40 3-Week Trend", 45], ["sentix_change", "Sentix Change", 35], ["eurusd_30d_trend", "EUR/USD 30-Day Trend", 20]
+    ]],
+    CAD_BOC: ["CAD", "cadboc", "BoC Rate Decision", [
+      ["cad_cpi_trim_median", "CAD CPI Trim / Median", 40], ["cad_unemployment_delta", "Canadian Unemployment Delta", 35], ["ois_pricing_gap", "OIS Pricing Gap", 25]
+    ]],
+    CAD_CPI: ["CAD", "cadcpi", "Canadian CPI Median & Trim", [
+      ["ivey_pmi_prices", "Ivey PMI Prices", 35], ["cfib_price_plans", "CFIB Price Plans", 30], ["wti_crude_mom", "WTI Crude MoM", 20], ["us_cpi_spillover", "US CPI Spillover", 15]
+    ]],
+    CAD_JOBS: ["CAD", "cadjobs", "Canadian Employment Change", [
+      ["ivey_pmi_employment", "Ivey PMI Employment", 40], ["cfib_hiring_plans", "CFIB Hiring Plans", 35], ["us_nfp_claims", "US NFP / Claims", 25]
+    ]],
+    CAD_RETAIL: ["CAD", "cadretail", "Canadian Monthly Retail Sales", [
+      ["statcan_flash_advance", "StatCan Flash Advance", 50], ["card_spending", "Card Spending", 30], ["cad_wages", "Canadian Wages", 20]
+    ]],
+    CAD_OIL: ["CAD", "cadoil", "Crude Oil / OPEC+ Supply Shocks", [
+      ["api_inventory_surprise", "API Inventory Surprise", 45], ["opec_delegate_bias", "OPEC+ Delegate Bias", 35], ["wti_trend", "WTI Trend", 20]
+    ]],
+    AUD_RBA: ["AUD", "audrba", "RBA Rate Decision", [
+      ["aud_trimmed_mean_cpi", "Australian Trimmed Mean CPI", 45], ["aud_unemployment_gap", "Australian Unemployment Gap", 35], ["asx_cash_futures", "ASX Cash Futures", 20]
+    ]],
+    AUD_CPI: ["AUD", "audcpi", "Australian CPI Trimmed Mean", [
+      ["mi_inflation_gauge", "Melbourne Institute Inflation Gauge", 40], ["nab_purchase_costs", "NAB Purchase Costs", 35], ["energy_rebate_filter", "Energy Rebate Filter", 25]
+    ]],
+    AUD_JOBS: ["AUD", "audjobs", "Australian Employment Change", [
+      ["nab_employment_index", "NAB Employment Index", 40], ["anz_job_ads", "ANZ-Indeed Job Ads", 35], ["judo_flash_pmi_jobs", "Judo Flash PMI Jobs", 25]
+    ]],
+    AUD_RETAIL: ["AUD", "audretail", "Australian Monthly Retail Sales", [
+      ["cba_household_spending", "CBA Household Spending", 45], ["westpac_sentiment", "Westpac Sentiment", 35], ["nab_retail_conditions", "NAB Retail Conditions", 20]
+    ]],
+    AUD_CHINA_PMI: ["AUD", "audchina", "China Stimulus / Caixin PMI", [
+      ["nbs_official_pmi", "NBS Official PMI", 45], ["iron_ore_5d_trend", "Iron Ore 5-Day Trend", 35], ["pboc_yuan_fixing", "PBoC Yuan Fixing", 20]
+    ]]
+  };
+  Object.entries(CATALYST_MOD_SPECS).forEach(([key, spec]) => {
+    const [cur, prefix, title, sourceFields] = spec;
+    MODS[key] = {
+      cur, prefix, api: `/api/predict-catalyst/${key}`, title,
+      heading: `${title} Leading Proxies`, tabLabel: `${FLAG[cur]} ${title}`,
+      fields: sourceFields.map(([name, label, weight]) => [name, `${label} [${weight}%] — signed standardized score (-1 to +1)`, 0, 0.1]),
+      checks: [],
+      note: "Enter each proxy as a signed standardized score from -1 to +1. Positive values indicate a stronger reading for the listed currency.",
+      labels: { up: `${cur} BULLISH`, down: `${cur} BEARISH`, flat: "NO-TRADE / LOW EDGE" }
+    };
+  });
   MODS.USD_NFP.labels  = MODULE_LABELS.NFP;
   MODS.USD_CPI.labels  = MODULE_LABELS.CPI;
   MODS.USD_PPI.labels  = MODULE_LABELS.PPI;
   MODS.USD_FOMC.labels = MODULE_LABELS.FOMC;
   const USD_PAYLOAD = { USD_NFP: nfpPayload, USD_CPI: cpiPayload, USD_PPI: ppiPayload, USD_FOMC: fomcPayload };
-  const TAB_ORDER = ["USD_NFP", "USD_CPI", "USD_PPI", "USD_FOMC", "GBP_CPI", "GBP_JOBS_V3", "EUR_CPI", "EUR_PMI"];
+  const NEW_CATALYST_KEYS = Object.keys(CATALYST_MOD_SPECS);
+  const TAB_ORDER = ["USD_NFP", "USD_CPI", "USD_PPI", "USD_FOMC", "GBP_CPI", "GBP_JOBS_V3", "EUR_CPI", "EUR_PMI", ...NEW_CATALYST_KEYS];
   const MOD_NAME = { USD_NFP: "NFP", USD_CPI: "CPI", USD_PPI: "PPI", USD_FOMC: "FOMC" };
   const TAB_ID = { USD_NFP: "NFP", USD_CPI: "CPI", USD_PPI: "PPI", USD_FOMC: "FOMC" };
   const tabIdFor = key => TAB_ID[key] || key.replace("_", "");
@@ -4509,6 +5045,87 @@ def index():
       ["core_or_services_forecast", "Services Flash PMI Forecast", 51.0, 0.1], ["core_or_services_actual", "Services Flash PMI Actual", 51.8, 0.1]] }
   };
 
+  Object.assign(DEC, {
+    USD_PCE: { url: "/api/decode-catalyst/USD_PCE", fields: [
+      ["core_mom", "Core MoM surprise score (-1 to +1)", 0, 0.1],
+      ["core_yoy", "Core YoY surprise score (-1 to +1)", 0, 0.1],
+      ["personal_spending", "Personal Spending surprise score (-1 to +1)", 0, 0.1],
+      ["core_mom_diff", "Raw Core MoM difference (%) — trap check", 0, 0.01],
+      ["spending_diff", "Raw Personal Spending difference (%) — trap check", 0, 0.1]
+    ] },
+    USD_ISM_SRV: { url: "/api/decode-catalyst/USD_ISM_SRV", fields: [
+      ["headline", "Headline surprise score (-1 to +1)", 0, 0.1],
+      ["prices_paid", "Prices Paid surprise score (-1 to +1)", 0, 0.1],
+      ["employment", "Employment surprise score (-1 to +1)", 0, 0.1],
+      ["new_orders", "New Orders surprise score (-1 to +1) — trap check", 0, 0.1]
+    ] },
+    EUR_ECB: { url: "/api/decode-catalyst/EUR_ECB", fields: [
+      ["rate_bps", "Rate decision difference (bps; hike positive, cut negative)", 0, 1],
+      ["statement_tone", "Statement tone score (-1 to +1)", 0, 0.1],
+      ["inflation_forecast", "Inflation forecast score (-1 to +1)", 0, 0.1]
+    ] },
+    EUR_DE_CPI: { url: "/api/decode-catalyst/EUR_DE_CPI", fields: [
+      ["hicp_yoy", "HICP YoY surprise score (-1 to +1)", 0, 0.1],
+      ["cpi_mom", "CPI MoM surprise score (-1 to +1)", 0, 0.1],
+      ["net_diff", "Raw net surprise difference (%) — priced-in trap check", 0, 0.01]
+    ] },
+    EUR_ZEW: { url: "/api/decode-catalyst/EUR_ZEW", fields: [
+      ["expectations", "Expectations surprise score (-1 to +1)", 0, 0.1],
+      ["current_conditions", "Current Conditions surprise score (-1 to +1)", 0, 0.1]
+    ] },
+    CAD_BOC: { url: "/api/decode-catalyst/CAD_BOC", fields: [
+      ["rate_bps", "Rate decision difference (bps; hike positive, cut negative)", 0, 1],
+      ["guidance", "Guidance score (-1 to +1)", 0, 0.1]
+    ] },
+    CAD_CPI: { url: "/api/decode-catalyst/CAD_CPI", fields: [
+      ["trim", "Trim surprise score (-1 to +1)", 0, 0.1],
+      ["median", "Median surprise score (-1 to +1)", 0, 0.1],
+      ["headline", "Headline surprise score (-1 to +1)", 0, 0.1]
+    ], selects: [
+      ["gasoline_driven_headline", "Was the headline beat driven by gasoline?", [["YES", "Yes"], ["NO", "No"]], "NO"]
+    ] },
+    CAD_JOBS: { url: "/api/decode-catalyst/CAD_JOBS", fields: [
+      ["fulltime_jobs", "Full-Time Jobs surprise score (-1 to +1)", 0, 0.1],
+      ["total_jobs", "Total Jobs surprise score (-1 to +1)", 0, 0.1],
+      ["unemployment_rate", "Unemployment Rate surprise score (falling = +)", 0, 0.1]
+    ] },
+    CAD_RETAIL: { url: "/api/decode-catalyst/CAD_RETAIL", fields: [
+      ["ex_autos_core", "Ex-Autos Core surprise score (-1 to +1)", 0, 0.1],
+      ["next_month_flash", "Next-Month Flash surprise score (-1 to +1)", 0, 0.1],
+      ["headline", "Headline surprise score (-1 to +1) — trap check", 0, 0.1]
+    ] },
+    CAD_OIL: { url: "/api/decode-catalyst/CAD_OIL", fields: [], selects: [
+      ["oil_surprise", "Oil Inventory / Supply Surprise", [["1", "Bullish oil / tighter supply"], ["-1", "Bearish oil / looser supply"]], "1"],
+      ["wti_breakout_held", "WTI T+5m breakout held?", [["YES", "Yes"], ["NO", "No"]], "NO"]
+    ] },
+    AUD_RBA: { url: "/api/decode-catalyst/AUD_RBA", fields: [
+      ["rate_bps", "Rate decision difference (bps; hike positive, cut negative)", 0, 1],
+      ["statement_tone", "Statement tone score (-1 to +1)", 0, 0.1]
+    ] },
+    AUD_CPI: { url: "/api/decode-catalyst/AUD_CPI", fields: [
+      ["trimmed_mean", "Trimmed Mean surprise score (-1 to +1)", 0, 0.1],
+      ["headline", "Headline surprise score (-1 to +1)", 0, 0.1]
+    ], selects: [
+      ["energy_rebate_distortion", "Electricity subsidy distortion?", [["YES", "Yes"], ["NO", "No"]], "NO"]
+    ] },
+    AUD_JOBS: { url: "/api/decode-catalyst/AUD_JOBS", fields: [
+      ["unemployment_rate", "Unemployment Rate surprise score (falling = +)", 0, 0.1],
+      ["employment_change", "Employment Change surprise score (-1 to +1)", 0, 0.1],
+      ["unemployment_rise_pct", "Raw unemployment rate rise (%) — trap check", 0, 0.1]
+    ], selects: [
+      ["jobs_beat", "Employment change beat consensus?", [["YES", "Yes"], ["NO", "No"]], "NO"]
+    ] },
+    AUD_RETAIL: { url: "/api/decode-catalyst/AUD_RETAIL", fields: [
+      ["volume_discretionary", "Discretionary Volume surprise score (-1 to +1)", 0, 0.1],
+      ["nominal_headline", "Nominal Headline surprise score (-1 to +1)", 0, 0.1],
+      ["food_inflation", "Food inflation surprise score (-1 to +1) — trap check", 0, 0.1]
+    ] },
+    AUD_CHINA_PMI: { url: "/api/decode-catalyst/AUD_CHINA_PMI", fields: [
+      ["caixin_pmi", "Caixin PMI surprise score (-1 to +1)", 0, 0.1],
+      ["usdcnh_reaction", "USD/CNH reaction score (-1 to +1; AUD confirmation = +)", 0, 0.1],
+      ["iron_ore_reaction", "Iron Ore reaction score (-1 to +1)", 0, 0.1]
+    ] }
+  });
   DEC.GBP_JOBS_V3 = DEC.GBP_JOBS;
 
   function decoderFormHtml(key, idp, inputs) {
@@ -4535,7 +5152,7 @@ def index():
     showDecode(`${idp}_out`, ok ? data : { verdict: "Could not decode", plan: errText(data) });
   }
 
-  // ---- desk views for the four new modules (built from the definitions above) ----
+  // ---- generic desk views built from module definitions above ----
   function buildDeskView(key) {
     const m = MODS[key];
     const p = m.prefix;
@@ -4902,6 +5519,7 @@ def index():
         <thead><tr><th>Pair / Asset</th><th>Direction</th><th>Est. 15m Range</th><th>Execution Note</th></tr></thead>
         <tbody>${Array.isArray(d.pairs) ? pairRows(d.pairs) : ""}</tbody>
       </table></div>
+      <p style="font-size:0.78rem; color:var(--muted); margin-top:0.55rem;"><em>MT5 Broker Audit (40 Mos): +139.5p won / -27.2p lost per month (+112.3 net pips/mo on #1 pair). Enter at T+1m candle close.</em></p>
       ${decoder}
     </div>`;
   }
@@ -4957,7 +5575,20 @@ def index():
     ONS: ["ONS", "https://www.ons.gov.uk/releasecalendar"],
     BRC: ["BRC", "https://brc.org.uk/"],
     REC: ["REC", "https://www.rec.uk.com/"],
-    PMI: ["S&P Global PMI", "https://www.pmi.spglobal.com/"]
+    PMI: ["S&P Global PMI", "https://www.pmi.spglobal.com/"],
+    ECB_RATE: ["Investing.com ECB Rate Monitor", "https://www.investing.com/central-banks/european-central-bank"],
+    BOC_RATE: ["Investing.com BoC Rate Monitor", "https://www.investing.com/central-banks/bank-of-canada"],
+    TV_DAX: ["TradingView DAX", "https://www.tradingview.com/symbols/XETR-DAX/"],
+    TV_EURUSD: ["TradingView EUR/USD", "https://www.tradingview.com/symbols/EURUSD/"],
+    CFIB: ["CFIB Business Barometer", "https://www.cfib-fcei.ca/en/research-economic-analysis/business-barometer"],
+    STATCAN: ["Statistics Canada Retail Trade", "https://www150.statcan.gc.ca/n1/en/subjects/retail_and_wholesale_trade/retail_trade"],
+    TV_WTI: ["TradingView WTI", "https://www.tradingview.com/symbols/NYMEX-CL1!/"],
+    FINANCIALJUICE: ["FinancialJuice OPEC+ / PBoC", "https://www.financialjuice.com/"],
+    ASX_RBA: ["ASX RBA Rate Tracker", "https://www.asx.com.au/markets/trade-our-derivatives-market/futures-market/rba-rate-tracker"],
+    MI: ["Melbourne Institute Inflation Gauge", "https://melbourneinstitute.unimelb.edu.au/publications/macroeconomics/inflation-gauge"],
+    ANZ_JOBS: ["ANZ-Indeed Job Ads", "https://www.anz.com.au/markets-research/economics/economic-indicators/anz-indeed-job-ads/"],
+    CBA_SPENDING: ["CBA Household Spending", "https://www.commbank.com.au/articles/newsroom.html"],
+    TV_IRON: ["TradingView Iron Ore", "https://www.tradingview.com/symbols/SGX-FEF1!/"]
   };
   const SHEET = [
     { key: "USD_NFP", cur: "USD", main: "First Friday of the month, 16:30 EAT", rows: [
@@ -5029,6 +5660,82 @@ def index():
       ["French Flash PMI [25%]", "Flash day, 11:15", "PMI"],
       ["ZEW Economic Sentiment / Sentix change [20%]", "ZEW 2nd/3rd Tuesday 13:00; Sentix first Monday 12:30", "FF"],
       ["Eurozone New Orders Sub-Index [15%]", "With the full HCOB release, 12:00", "PMI"]
+    ] },
+    { key: "USD_PCE", cur: "USD", main: "Monthly, around 16:30 EAT", rows: [
+      ["Core CPI Surprise [55%]", "CPI release, 16:30", "FF"],
+      ["Core PPI Surprise [30%]", "PPI release, 16:30", "FF"],
+      ["Cleveland Fed Nowcast [15%]", "Updated daily before PCE", "CLEV"]
+    ] },
+    { key: "USD_ISM_SRV", cur: "USD", main: "First business day, 17:00 EAT", rows: [
+      ["S&P Flash Services PMI [55%]", "Flash release, usually mid-month", "PMI"],
+      ["ADP Employment [25%]", "Monthly, Wednesday before NFP", "FF"],
+      ["ISM Manufacturing Prices [20%]", "First business day, 17:00 EAT", "ISM"]
+    ] },
+    { key: "EUR_ECB", cur: "EUR", main: "ECB decision / press conference, scheduled dates", rows: [
+      ["Eurozone Core Flash CPI [40%]", "Eurostat flash release", "FF"],
+      ["Eurozone Composite PMI [35%]", "Flash release, usually mid-month", "PMI"],
+      ["Eurozone Wage Growth [25%]", "Check ECB release calendar", "ECB_RATE"]
+    ] },
+    { key: "EUR_DE_CPI", cur: "EUR", main: "German state CPIs, morning before national preliminary CPI", rows: [
+      ["NRW CPI [40%]", "State release morning", "FF"],
+      ["Bavaria CPI [30%]", "State release morning", "FF"],
+      ["Hesse / Saxony CPI [30%]", "State release morning", "FF"]
+    ] },
+    { key: "EUR_ZEW", cur: "EUR", main: "Second / third Tuesday, 13:00 EAT", rows: [
+      ["DAX 40 3-Week Trend [45%]", "Daily, update before release", "TV_DAX"],
+      ["Sentix Change [35%]", "First Monday of the month", "FF"],
+      ["EUR/USD 30-Day Trend [20%]", "Daily, update before release", "TV_EURUSD"]
+    ] },
+    { key: "CAD_BOC", cur: "CAD", main: "BoC scheduled policy dates", rows: [
+      ["CAD CPI Trim / Median [40%]", "Monthly CPI release", "FF"],
+      ["Canadian Unemployment Delta [35%]", "Monthly Labour Force Survey", "FF"],
+      ["OIS Pricing Gap [25%]", "Check rate pricing before decision", "BOC_RATE"]
+    ] },
+    { key: "CAD_CPI", cur: "CAD", main: "Monthly CPI release, typically 08:30 ET", rows: [
+      ["Ivey PMI Prices [35%]", "Monthly PMI release", "FF"],
+      ["CFIB Price Plans [30%]", "Monthly Business Barometer", "CFIB"],
+      ["WTI Crude MoM [20%]", "Daily / month-end", "TV_WTI"],
+      ["US CPI Spillover [15%]", "US CPI release", "FF"]
+    ] },
+    { key: "CAD_JOBS", cur: "CAD", main: "Monthly Canadian Labour Force Survey", rows: [
+      ["Ivey PMI Employment [40%]", "Monthly PMI release", "FF"],
+      ["CFIB Hiring Plans [35%]", "Monthly Business Barometer", "CFIB"],
+      ["US NFP / Claims [25%]", "NFP and weekly claims releases", "FF"]
+    ] },
+    { key: "CAD_RETAIL", cur: "CAD", main: "Monthly Retail Trade release, typically 08:30 ET", rows: [
+      ["StatCan Flash Advance [50%]", "Check advance / flash estimates", "STATCAN"],
+      ["Card Spending [30%]", "Update with advance estimates", "STATCAN"],
+      ["Canadian Wages [20%]", "Monthly Labour Force Survey", "FF"]
+    ] },
+    { key: "CAD_OIL", cur: "CAD", main: "Weekly inventory / scheduled OPEC+ headlines", rows: [
+      ["API Inventory Surprise [45%]", "Weekly, Tuesday afternoon ET", "FINANCIALJUICE"],
+      ["OPEC+ Delegate Bias [35%]", "Monitor verified delegate headlines", "FINANCIALJUICE"],
+      ["WTI Trend [20%]", "Live market data", "TV_WTI"]
+    ] },
+    { key: "AUD_RBA", cur: "AUD", main: "RBA scheduled policy dates", rows: [
+      ["Australian Trimmed Mean CPI [45%]", "Quarterly CPI release", "FF"],
+      ["Australian Unemployment Gap [35%]", "Monthly Labour Force release", "FF"],
+      ["ASX Cash Futures [20%]", "Check policy pricing ahead of decision", "ASX_RBA"]
+    ] },
+    { key: "AUD_CPI", cur: "AUD", main: "Monthly CPI indicator / quarterly CPI release", rows: [
+      ["Melbourne Institute Inflation Gauge [40%]", "Monthly publication", "MI"],
+      ["NAB Purchase Costs [35%]", "Monthly business survey", "FF"],
+      ["Energy Rebate Filter [25%]", "Check subsidy / rebate timing", "MI"]
+    ] },
+    { key: "AUD_JOBS", cur: "AUD", main: "Monthly Labour Force release, typically 11:30 AET", rows: [
+      ["NAB Employment Index [40%]", "Monthly business survey", "FF"],
+      ["ANZ-Indeed Job Ads [35%]", "Monthly publication", "ANZ_JOBS"],
+      ["Judo Flash PMI Jobs [25%]", "Flash release, usually mid-month", "PMI"]
+    ] },
+    { key: "AUD_RETAIL", cur: "AUD", main: "Monthly Retail Trade release", rows: [
+      ["CBA Household Spending [45%]", "Monthly Household Spending Insights", "CBA_SPENDING"],
+      ["Westpac Sentiment [35%]", "Monthly survey release", "FF"],
+      ["NAB Retail Conditions [20%]", "Monthly business survey", "FF"]
+    ] },
+    { key: "AUD_CHINA_PMI", cur: "AUD", main: "China PMI / stimulus announcements", rows: [
+      ["NBS Official PMI [45%]", "Monthly, final calendar day / first day", "FF"],
+      ["Iron Ore 5-Day Trend [35%]", "Live market data", "TV_IRON"],
+      ["PBoC Yuan Fixing [20%]", "Daily fixing / official notices", "FINANCIALJUICE"]
     ] }
   ];
 
@@ -5044,7 +5751,7 @@ def index():
       const rows = s.rows.map(r => `<tr class="sh-row" data-cur="${s.cur}"><td>${esc(r[0])}</td><td>${esc(r[1])}</td><td>${link(r[2])}</td></tr>`).join("");
       return head + rows;
     }).join("");
-    const chips = ["ALL", "USD", "GBP", "EUR"].map(c =>
+    const chips = ["ALL", "USD", "GBP", "EUR", "CAD", "AUD"].map(c =>
       `<button class="cur-chip sheet-chip${c === "ALL" ? " active" : ""}" data-cur="${c}" onclick="sheetFilter('${c}')">${FILTER_LABEL[c]}</button>`).join("");
     return `<details class="card desk-only" id="sheetCard" style="border-color: var(--gold);">
       <summary style="cursor:pointer; font-weight:800; color:var(--gold-bright);">📅 Master Red-Folder Release &amp; Data-Entry Schedule (EAT)</summary>
@@ -5293,7 +6000,7 @@ def index():
   const REL_PILL = { HIT: "hit", MISS: "miss", TRAP: "trap", INLINE: "done", "NO CALL": "done", PENDING: "up" };
 
   function relLedgerHtml() {
-    const chips = ["ALL", "USD", "GBP", "EUR"].map(c =>
+    const chips = ["ALL", "USD", "GBP", "EUR", "CAD", "AUD"].map(c =>
       `<button class="cur-chip rel-chip${c === "ALL" ? " active" : ""}" data-cur="${c}" onclick="relSetFilter('${c}')">${FILTER_LABEL[c]}</button>`).join("");
     return `<details class="card desk-only" id="relCard" style="border-color: var(--gold);" ontoggle="if (this.open) loadRelLedger()">
       <summary style="cursor:pointer; font-weight:800; color:var(--gold-bright);">📒 Release Ledger — Hit / Miss / Trap for Every News Release (Admin Only)</summary>
@@ -5830,7 +6537,7 @@ def index():
     if (v2Ready) return;
     v2Ready = true;
     const tabsBox = document.getElementById("tabsBox");
-    ["GBP_CPI", "GBP_JOBS_V3", "EUR_CPI", "EUR_PMI"].forEach(k => {
+    ["GBP_CPI", "GBP_JOBS_V3", "EUR_CPI", "EUR_PMI", ...NEW_CATALYST_KEYS].forEach(k => {
       tabsBox.insertAdjacentHTML("beforeend", `<button class="tab" id="tab${tabIdFor(k)}" onclick="switchTab('${k}')">${MODS[k].tabLabel}</button>`);
       document.getElementById("newViews").insertAdjacentHTML("beforeend", buildDeskView(k));
     });
@@ -5844,9 +6551,7 @@ def index():
     document.getElementById("queueCard").insertAdjacentHTML("beforebegin", sheetHtml());
     document.getElementById("queueCard").insertAdjacentHTML("beforebegin", payAdminHtml());
     document.getElementById("queueCard").insertAdjacentHTML("beforebegin", relLedgerHtml());
-    document.getElementById("queueCard").insertAdjacentHTML("beforebegin", calibrationHtml());
-    document.getElementById("queueCard").insertAdjacentHTML("beforebegin", studyCardHtml());
-    document.getElementById("curFilter").innerHTML = ["ALL", "USD", "GBP", "EUR"].map(c =>
+    document.getElementById("curFilter").innerHTML = ["ALL", "USD", "GBP", "EUR", "CAD", "AUD"].map(c =>
       `<button class="cur-chip${c === "ALL" ? " active" : ""}" data-cur="${c}" onclick="setCurFilter('${c}')">${FILTER_LABEL[c]}</button>`).join("");
   }
 
