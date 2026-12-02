@@ -17,6 +17,7 @@ from concurrent.futures import ThreadPoolExecutor
 from typing import Optional
 from collections import defaultdict, deque
 from datetime import datetime, timedelta, timezone
+from zoneinfo import ZoneInfo
 import requests
 from fastapi import FastAPI, HTTPException, Depends, Request, Response
 from fastapi.responses import HTMLResponse
@@ -2786,13 +2787,16 @@ def next_events(request: Request, response: Response, user: str = Depends(curren
     want_all = is_admin and request.query_params.get("all") == "1"
     conn = get_db_conn()
     cur = conn.cursor()
-    pay_cfg, grants = None, {}
+    pay_cfg, grants, payment_phone = None, {}, ""
     try:
         events = _read_events(cur, ph_for(conn))
         if not is_admin:
             pay_cfg = _pay_cfg_read(cur, ph_for(conn))
             if pay_cfg["enabled"]:
                 grants = _grants_read(cur, ph_for(conn), user)
+                cur.execute(f"SELECT whatsapp FROM users WHERE email = {ph_for(conn)}", (user,))
+                user_row = cur.fetchone()
+                payment_phone = user_row["whatsapp"] if user_row else ""
     finally:
         cur.close()
         conn.close()
@@ -2844,7 +2848,8 @@ def next_events(request: Request, response: Response, user: str = Depends(curren
             e["locked"] = True
             e["result"], e["decoded"], e["inputs"] = None, None, {}
     return {"server_time": server_time, "next_date": next_date, "events": todays,
-            "payments": {"enabled": bool(pay_cfg and pay_cfg["enabled"]), "price_kes": (pay_cfg or PAY_CFG_DEFAULT)["price_kes"]}}
+            "payments": {"enabled": bool(pay_cfg and pay_cfg["enabled"]), "price_kes": (pay_cfg or PAY_CFG_DEFAULT)["price_kes"],
+                         "whatsapp": payment_phone}}
 
 # ---------------------------------------------------------------------------
 # Eurozone CPI Post-Release Decoder v2 + admin ledger / calibration
@@ -3546,18 +3551,27 @@ def release_ledger_csv(admin: str = Depends(require_admin)):
                     headers={"Content-Disposition": 'attachment; filename="release_ledger.csv"', "Cache-Control": "no-store"})
 
 # ---------------------------------------------------------------------------
-# Payments (Paystack, M-Pesa) + per-event access + sign-up abuse checks
+# Payments (M-Pesa Daraja) + per-event access + sign-up abuse checks
 # Nothing here changes behaviour until the admin turns payments ON in the Payments card.
-# Everything is stored in site_settings (no schema change). Keys come from Render environment settings.
+# Everything is stored in site_settings (no schema change). Provider credentials come from environment settings.
 # ---------------------------------------------------------------------------
-try:
-    from starlette.concurrency import run_in_threadpool
-except ImportError:  # very old Starlette: fall back to calling directly
-    run_in_threadpool = None
-
-PAYSTACK_SECRET_KEY = os.getenv("PAYSTACK_SECRET_KEY", "").strip()
-PAYSTACK_WEBHOOK_SECRET = os.getenv("PAYSTACK_WEBHOOK_SECRET", "").strip()
-PAYSTACK_API = "https://api.paystack.co"
+DARAJA_ENV = os.getenv("DARAJA_ENV", "").strip().lower()
+DARAJA_CONSUMER_KEY = os.getenv("DARAJA_CONSUMER_KEY", "").strip()
+DARAJA_CONSUMER_SECRET = os.getenv("DARAJA_CONSUMER_SECRET", "").strip()
+DARAJA_SHORTCODE = os.getenv("DARAJA_SHORTCODE", "").strip()
+DARAJA_PASSKEY = os.getenv("DARAJA_PASSKEY", "").strip()
+DARAJA_TRANSACTION_TYPE = os.getenv("DARAJA_TRANSACTION_TYPE", "CustomerPayBillOnline").strip()
+DARAJA_CALLBACK_SECRET = os.getenv("DARAJA_CALLBACK_SECRET", "").strip()
+PUBLIC_BASE_URL = os.getenv("PUBLIC_BASE_URL", "").strip().rstrip("/")
+DARAJA_BASE_URL = {
+    "sandbox": "https://sandbox.safaricom.co.ke",
+    "production": "https://api.safaricom.co.ke",
+}.get(DARAJA_ENV, "")
+DARAJA_TRANSACTION_TYPES = {"CustomerPayBillOnline", "CustomerBuyGoodsOnline"}
+DARAJA_TOKEN_TTL = 50 * 60
+_DARAJA_TOKEN = None
+_DARAJA_TOKEN_EXPIRES = 0.0
+_DARAJA_TOKEN_LOCK = threading.Lock()
 PAY_CFG_KEY = "pay_config"
 PAY_PAYMENTS_KEY = "pay_payments"
 PAY_FREE_KEY = "pay_free_ids"
@@ -3697,20 +3711,102 @@ def _try_free_grant(email, ev):
             cur.close(); conn.close()
 
 def _base_url(request: Request) -> str:
-    env = os.getenv("PUBLIC_BASE_URL", "").strip().rstrip("/")
-    if env:
-        return env
+    if PUBLIC_BASE_URL:
+        return PUBLIC_BASE_URL
     proto = request.headers.get("x-forwarded-proto") or ("https" if COOKIE_SECURE else "http")
     return f"{proto.split(',')[0].strip()}://{request.headers.get('host', 'localhost')}"
 
+def _daraja_configured() -> bool:
+    return bool(
+        DARAJA_BASE_URL and DARAJA_CONSUMER_KEY and DARAJA_CONSUMER_SECRET and DARAJA_SHORTCODE
+        and DARAJA_PASSKEY and DARAJA_CALLBACK_SECRET and PUBLIC_BASE_URL.startswith("https://")
+        and DARAJA_TRANSACTION_TYPE in DARAJA_TRANSACTION_TYPES
+    )
+
+def _daraja_callback_url(mask_secret: bool = False) -> str:
+    secret = DARAJA_CALLBACK_SECRET
+    if mask_secret and secret:
+        secret = ("*" * max(8, len(secret) - 4)) + secret[-4:]
+    return f"{PUBLIC_BASE_URL}/api/mpesa/callback/{secret}" if PUBLIC_BASE_URL else ""
+
+def _daraja_access_token():
+    global _DARAJA_TOKEN, _DARAJA_TOKEN_EXPIRES
+    if not (DARAJA_BASE_URL and DARAJA_CONSUMER_KEY and DARAJA_CONSUMER_SECRET):
+        return None
+    with _DARAJA_TOKEN_LOCK:
+        if _DARAJA_TOKEN and time.time() < _DARAJA_TOKEN_EXPIRES:
+            return _DARAJA_TOKEN
+        try:
+            response = requests.get(
+                f"{DARAJA_BASE_URL}/oauth/v1/generate?grant_type=client_credentials",
+                auth=(DARAJA_CONSUMER_KEY, DARAJA_CONSUMER_SECRET), timeout=15,
+            )
+            data = response.json()
+            token = data.get("access_token") if response.status_code < 400 else None
+        except Exception:
+            token = None
+        if not isinstance(token, str) or not token:
+            _DARAJA_TOKEN, _DARAJA_TOKEN_EXPIRES = None, 0.0
+            return None
+        _DARAJA_TOKEN = token
+        _DARAJA_TOKEN_EXPIRES = time.time() + DARAJA_TOKEN_TTL
+        return _DARAJA_TOKEN
+
+def _daraja_request(path: str, body: dict):
+    global _DARAJA_TOKEN, _DARAJA_TOKEN_EXPIRES
+    for attempt in range(2):
+        token = _daraja_access_token()
+        if not token:
+            return None
+        try:
+            response = requests.post(
+                f"{DARAJA_BASE_URL}{path}", json=body, timeout=15,
+                headers={"Authorization": f"Bearer {token}"},
+            )
+        except Exception:
+            return None
+        if response.status_code != 401 or attempt:
+            return response
+        with _DARAJA_TOKEN_LOCK:
+            _DARAJA_TOKEN, _DARAJA_TOKEN_EXPIRES = None, 0.0
+    return None
+
+def _daraja_timestamp():
+    return datetime.now(ZoneInfo("Africa/Nairobi")).strftime("%Y%m%d%H%M%S")
+
+def _daraja_password(timestamp: str) -> str:
+    raw = f"{DARAJA_SHORTCODE}{DARAJA_PASSKEY}{timestamp}".encode()
+    return base64.b64encode(raw).decode("ascii")
+
+def _normalise_mpesa_phone(phone: str) -> str:
+    value = re.sub(r"[\s()\-]", "", (phone or "").strip())
+    if not re.fullmatch(r"(?:07|01)\d{8}", value):
+        if re.fullmatch(r"\+?254[71]\d{8}", value):
+            return value.lstrip("+")
+        raise HTTPException(status_code=422, detail="Enter a valid Kenyan M-Pesa number, such as 0712345678 or 254712345678.")
+    return "254" + value[1:]
+
+def _mpesa_amount(value):
+    if isinstance(value, bool):
+        return None
+    try:
+        amount = float(value)
+    except (TypeError, ValueError):
+        return None
+    return int(amount) if amount >= 0 and amount.is_integer() else None
+
 class PayStartReq(BaseModel):
+    event_id: str
+    phone: str
+
+class PayCheckReq(BaseModel):
     event_id: str
 
 @app.post("/api/pay/start")
 def pay_start(req: PayStartReq, request: Request, user: str = Depends(current_user)):
     limiter.check(f"pay-start:{user}", 10, 600)
-    if not PAYSTACK_SECRET_KEY:
-        raise HTTPException(status_code=503, detail="Payments are not set up yet. Please try again later.")
+    if not _daraja_configured():
+        raise HTTPException(status_code=503, detail="M-Pesa payments are not set up yet. Please try again later.")
     conn = get_db_conn(); cur = conn.cursor()
     try:
         ph = ph_for(conn)
@@ -3727,20 +3823,39 @@ def pay_start(req: PayStartReq, request: Request, user: str = Depends(current_us
     ekey = _event_key(ev)
     if ekey in grants:
         return {"already": True}
-    reference = "am-" + secrets.token_hex(10)
-    cents = int(round(cfg["price_kes"] * 100))
-    body = {"email": user, "amount": cents, "currency": "KES", "reference": reference,
-            "callback_url": _base_url(request) + "/", "metadata": {"event_key": ekey, "app_user": user}}
+    phone = _normalise_mpesa_phone(req.phone)
+    amount = _mpesa_amount(cfg["price_kes"])
+    if amount is None or amount < 1:
+        raise HTTPException(status_code=503, detail="The event price is not a valid whole number of Kenyan shillings. Please contact support.")
+    reference = "am" + secrets.token_hex(5)
+    timestamp = _daraja_timestamp()
+    body = {
+        "BusinessShortCode": DARAJA_SHORTCODE,
+        "Password": _daraja_password(timestamp),
+        "Timestamp": timestamp,
+        "TransactionType": DARAJA_TRANSACTION_TYPE,
+        "Amount": amount,
+        "PartyA": phone,
+        "PartyB": DARAJA_SHORTCODE,
+        "PhoneNumber": phone,
+        "CallBackURL": _daraja_callback_url(),
+        "AccountReference": reference[:12],
+        "TransactionDesc": "Event unlock",
+    }
+    response = _daraja_request("/mpesa/stkpush/v1/processrequest", body)
     try:
-        r = requests.post(f"{PAYSTACK_API}/transaction/initialize", json=body, timeout=15,
-                          headers={"Authorization": f"Bearer {PAYSTACK_SECRET_KEY}"})
-        data = r.json()
+        data = response.json() if response is not None else {}
     except Exception:
-        log.exception("Paystack initialize failed")
-        raise HTTPException(status_code=502, detail="Could not reach the payment service. Please try again.")
-    if r.status_code >= 400 or not data.get("status") or not (data.get("data") or {}).get("authorization_url"):
-        log.warning("Paystack initialize rejected: %s", str(data)[:300])
-        raise HTTPException(status_code=502, detail="The payment service did not accept the request. Please try again later.")
+        data = {}
+    if response is None:
+        raise HTTPException(status_code=502, detail="Could not reach M-Pesa. Please try again.")
+    if response.status_code >= 400 or str(data.get("ResponseCode")) != "0":
+        log.warning("Daraja STK push was not accepted (HTTP %s).", response.status_code)
+        raise HTTPException(status_code=502, detail="M-Pesa did not accept the payment request. Check the number and try again.")
+    checkout_id = data.get("CheckoutRequestID")
+    merchant_id = data.get("MerchantRequestID")
+    if not isinstance(checkout_id, str) or not checkout_id:
+        raise HTTPException(status_code=502, detail="M-Pesa did not return a payment request ID. Please try again.")
     now = _utc_iso()
     with _PAY_LOCK:
         conn = get_db_conn(); cur = conn.cursor()
@@ -3749,8 +3864,9 @@ def pay_start(req: PayStartReq, request: Request, user: str = Depends(current_us
             payments = _setting_get(cur, ph, PAY_PAYMENTS_KEY) or {}
             _record_payment_row(payments, {
                 "reference": reference, "email": user, "event_key": ekey, "event_id": ev["event_id"],
-                "release_date": ekey.split("|")[0], "amount_kes": cfg["price_kes"], "amount_cents": cents,
-                "currency": "KES", "method": "PAID", "status": "PENDING", "created_at": now, "paid_at": None})
+                "release_date": ekey.split("|")[0], "amount_kes": amount,
+                "currency": "KES", "method": "PAID", "status": "PENDING", "created_at": now, "paid_at": None,
+                "merchant_request_id": merchant_id, "checkout_request_id": checkout_id})
             _setting_set(conn, cur, PAY_PAYMENTS_KEY, payments, PAY_STORE_CHARS)
             conn.commit()
         except HTTPException:
@@ -3760,12 +3876,10 @@ def pay_start(req: PayStartReq, request: Request, user: str = Depends(current_us
             raise HTTPException(status_code=500, detail="Could not start the payment. Please try again.")
         finally:
             cur.close(); conn.close()
-    return {"authorization_url": data["data"]["authorization_url"], "reference": reference}
+    return {"reference": reference, "pending": True}
 
-def _fulfil_payment(reference: str):
-    """Ask Paystack directly whether this reference was paid, then unlock the event. Safe to call repeatedly."""
-    if not PAYSTACK_SECRET_KEY:
-        raise HTTPException(status_code=503, detail="Payments are not set up yet.")
+def _fulfil_payment(reference: str, callback_amount=None, callback_receipt=None):
+    """Confirm payment directly with Daraja before granting access. Safe to call repeatedly."""
     conn = get_db_conn(); cur = conn.cursor()
     try:
         payments = _setting_get(cur, ph_for(conn), PAY_PAYMENTS_KEY) or {}
@@ -3776,25 +3890,47 @@ def _fulfil_payment(reference: str):
         raise HTTPException(status_code=404, detail="Payment not found.")
     if pay.get("status") == "SUCCESS":
         return {"status": "SUCCESS", "event_id": pay.get("event_id")}
+    if not _daraja_configured() or not pay.get("checkout_request_id"):
+        return {"status": "PENDING", "event_id": pay.get("event_id")}
+    timestamp = _daraja_timestamp()
+    body = {
+        "BusinessShortCode": DARAJA_SHORTCODE,
+        "Password": _daraja_password(timestamp),
+        "Timestamp": timestamp,
+        "CheckoutRequestID": pay["checkout_request_id"],
+    }
+    response = _daraja_request("/mpesa/stkpushquery/v1/query", body)
     try:
-        r = requests.get(f"{PAYSTACK_API}/transaction/verify/{reference}", timeout=15,
-                         headers={"Authorization": f"Bearer {PAYSTACK_SECRET_KEY}"})
-        body = r.json()
+        result = response.json() if response is not None else {}
     except Exception:
-        log.exception("Paystack verify failed")
+        result = {}
+    if response is None or response.status_code >= 400:
         return {"status": "PENDING", "event_id": pay.get("event_id")}
-    d = body.get("data") or {}
-    status = str(d.get("status") or "").lower()
-    if r.status_code >= 400 or not body.get("status"):
+    result_code = str(result.get("ResultCode", ""))
+    if result_code != "0":
+        description = str(result.get("ResultDesc", "")).lower()
+        if result_code in {"1032", "1037", "2001", "1"}:
+            _set_payment_status(reference, "FAILED", result)
+            return {"status": "FAILED", "event_id": pay.get("event_id")}
+        if result_code in {"1001", "1002", "1003", "500.001.1001", "500.001.1002"} or any(
+            word in description for word in ("processing", "pending", "initiated", "system busy")
+        ):
+            return {"status": "PENDING", "event_id": pay.get("event_id")}
+        if result_code:
+            _set_payment_status(reference, "FAILED", result)
+            return {"status": "FAILED", "event_id": pay.get("event_id")}
         return {"status": "PENDING", "event_id": pay.get("event_id")}
-    if status != "success":
-        new = "FAILED" if status in ("failed", "reversed") else "PENDING"
-        if new == "FAILED":
-            _set_payment_status(reference, "FAILED", d)
-        return {"status": new, "event_id": pay.get("event_id")}
-    if d.get("amount") != pay.get("amount_cents") or str(d.get("currency") or "KES").upper() != "KES":
-        log.warning("Payment amount mismatch for %s: %s %s", reference, d.get("amount"), d.get("currency"))
-        _set_payment_status(reference, "FAILED", d, note="amount mismatch")
+    expected_amount = _mpesa_amount(pay.get("amount_kes"))
+    query_amount = (_mpesa_amount(result.get("Amount")) if "Amount" in result else None)
+    if "Amount" in result and query_amount is None:
+        query_amount = -1
+    if (
+        expected_amount is None or expected_amount < 1
+        or (callback_amount is not None and callback_amount != expected_amount)
+        or (query_amount is not None and query_amount != expected_amount)
+    ):
+        log.warning("M-Pesa payment amount mismatch for reference %s.", reference)
+        _set_payment_status(reference, "FAILED", result, note="amount mismatch")
         return {"status": "FAILED", "event_id": pay.get("event_id")}
     with _PAY_LOCK:
         conn = get_db_conn(); cur = conn.cursor()
@@ -3804,7 +3940,10 @@ def _fulfil_payment(reference: str):
             rec = payments.get(reference)
             if rec and rec.get("status") != "SUCCESS":
                 now = _utc_iso()
-                rec.update({"status": "SUCCESS", "paid_at": now, "channel": d.get("channel")})
+                rec.update({
+                    "status": "SUCCESS", "paid_at": now,
+                    "mpesa_receipt_number": result.get("MpesaReceiptNumber") or callback_receipt,
+                })
                 _grant_access(conn, cur, ph, rec["email"], rec["event_key"], {"type": "PAID", "at": now, "reference": reference})
                 _setting_set(conn, cur, PAY_PAYMENTS_KEY, payments, PAY_STORE_CHARS)
                 conn.commit()
@@ -3846,7 +3985,7 @@ def pay_verify(reference: str, user: str = Depends(current_user)):
     return _fulfil_payment(reference)
 
 @app.post("/api/pay/check")
-def pay_check(req: PayStartReq, user: str = Depends(current_user)):
+def pay_check(req: PayCheckReq, user: str = Depends(current_user)):
     """The client says 'I already paid': re-check their most recent pending payments for this event."""
     limiter.check(f"pay-check:{user}", 20, 600)
     conn = get_db_conn(); cur = conn.cursor()
@@ -3854,58 +3993,46 @@ def pay_check(req: PayStartReq, user: str = Depends(current_user)):
         payments = _setting_get(cur, ph_for(conn), PAY_PAYMENTS_KEY) or {}
     finally:
         cur.close(); conn.close()
-    mine = sorted([p for p in payments.values() if p.get("email") == user and p.get("event_id") == req.event_id and p.get("status") == "PENDING"],
+    mine_for_event = [p for p in payments.values() if p.get("email") == user and p.get("event_id") == req.event_id]
+    mine = sorted([p for p in mine_for_event if p.get("status") == "PENDING"],
                   key=lambda p: p.get("created_at", ""), reverse=True)[:3]
-    unlocked = False
+    unlocked = any(p.get("status") == "SUCCESS" for p in mine_for_event)
     for p in mine:
         if _fulfil_payment(p["reference"]).get("status") == "SUCCESS":
             unlocked = True
     return {"unlocked": unlocked, "checked": len(mine)}
 
-def _verify_webhook(raw: bytes, headers) -> bool:
-    new_sig = headers.get("paystack-signature")
-    if new_sig and PAYSTACK_WEBHOOK_SECRET:
-        t, entries = None, []
-        for part in new_sig.split(","):
-            k, _, v = part.partition("=")
-            k, v = k.strip(), v.strip()
-            if k == "t" and v.isdigit():
-                t = int(v)
-            elif k == "v1" and ":" in v:
-                entries.append(v.split(":", 1)[1])
-        if t is not None and entries and abs(time.time() - t) <= 300:
-            expected = hmac.new(PAYSTACK_WEBHOOK_SECRET.encode(), f"{t}.".encode() + raw, hashlib.sha512).hexdigest()
-            if any(hmac.compare_digest(expected, h.lower()) for h in entries):
-                return True
-    old_sig = headers.get("x-paystack-signature")
-    if old_sig and PAYSTACK_SECRET_KEY:
-        expected = hmac.new(PAYSTACK_SECRET_KEY.encode(), raw, hashlib.sha512).hexdigest()
-        if hmac.compare_digest(expected, old_sig.lower()):
-            return True
-    return False
-
-@app.post("/api/paystack/webhook")
-async def paystack_webhook(request: Request):
-    raw = await request.body()
-    if not _verify_webhook(raw, request.headers):
-        raise HTTPException(status_code=401, detail="Invalid signature")
+@app.post("/api/mpesa/callback/{secret}")
+async def mpesa_callback(secret: str, request: Request):
+    if not DARAJA_CALLBACK_SECRET or not hmac.compare_digest(
+        secret.encode("utf-8"), DARAJA_CALLBACK_SECRET.encode("utf-8")
+    ):
+        raise HTTPException(status_code=404, detail="Not found.")
     try:
-        event = json.loads(raw.decode("utf-8"))
+        body = await request.json()
+        callback = ((body.get("Body") or {}).get("stkCallback") or {})
+        checkout_id = callback.get("CheckoutRequestID")
+        metadata_items = ((callback.get("CallbackMetadata") or {}).get("Item") or [])
+        amount_item = next((item for item in metadata_items if item.get("Name") == "Amount"), None)
+        callback_amount = _mpesa_amount(amount_item.get("Value")) if amount_item is not None else None
+        if amount_item is not None and callback_amount is None:
+            callback_amount = -1
+        receipt_item = next((item for item in metadata_items if item.get("Name") == "MpesaReceiptNumber"), None)
+        callback_receipt = receipt_item.get("Value") if receipt_item is not None else None
+        conn = get_db_conn(); cur = conn.cursor()
+        try:
+            payments = _setting_get(cur, ph_for(conn), PAY_PAYMENTS_KEY) or {}
+        finally:
+            cur.close(); conn.close()
+        reference = next(
+            (p.get("reference") for p in payments.values() if p.get("checkout_request_id") == checkout_id),
+            None,
+        )
+        if reference:
+            _fulfil_payment(reference, callback_amount=callback_amount, callback_receipt=callback_receipt)
     except Exception:
-        return {"status": "ignored"}
-    if event.get("event") == "charge.success":
-        ref = (event.get("data") or {}).get("reference")
-        if ref:
-            try:
-                if run_in_threadpool:
-                    await run_in_threadpool(_fulfil_payment, ref)
-                else:
-                    _fulfil_payment(ref)
-            except HTTPException:
-                pass   # unknown reference or setup problem: acknowledge so Paystack does not keep retrying
-            except Exception:
-                log.exception("Webhook fulfilment failed")
-    return {"status": "ok"}
+        log.warning("M-Pesa callback could not be processed.")
+    return {"ResultCode": 0, "ResultDesc": "Accepted"}
 
 # ---------------- admin: config, payments list, manual approval, review list ----------------
 class PayConfigReq(BaseModel):
@@ -3920,16 +4047,20 @@ def get_pay_config(request: Request, admin: str = Depends(require_admin)):
         cfg = _pay_cfg_read(cur, ph_for(conn))
     finally:
         cur.close(); conn.close()
-    return {"config": cfg, "secret_set": bool(PAYSTACK_SECRET_KEY), "webhook_secret_set": bool(PAYSTACK_WEBHOOK_SECRET),
-            "webhook_url": _base_url(request) + "/api/paystack/webhook",
-            "mode": ("live" if PAYSTACK_SECRET_KEY.startswith("sk_live") else "test" if PAYSTACK_SECRET_KEY.startswith("sk_test") else "unset")}
+    env = DARAJA_ENV if DARAJA_ENV in ("sandbox", "production") else "unset"
+    callback_url = _daraja_callback_url(mask_secret=True)
+    if not callback_url:
+        callback_url = _base_url(request) + "/api/mpesa/callback/not-configured"
+    return {"config": cfg, "daraja_configured": _daraja_configured(), "env": env, "callback_url": callback_url}
 
 @app.post("/api/admin/pay-config")
 def save_pay_config(req: PayConfigReq, admin: str = Depends(require_admin)):
     price = _num(req.price_kes, 1, 200000, "price_kes")
-    if req.enabled and not PAYSTACK_SECRET_KEY:
-        raise HTTPException(status_code=400, detail="Add PAYSTACK_SECRET_KEY in Render's environment settings before turning payments on.")
-    cfg = {"enabled": bool(req.enabled), "price_kes": price, "free_first_event": bool(req.free_first_event)}
+    if req.enabled and not _daraja_configured():
+        raise HTTPException(status_code=400, detail="Configure the Daraja environment, credentials, callback secret, and HTTPS public base URL before turning payments on.")
+    if not float(price).is_integer():
+        raise HTTPException(status_code=422, detail="'price_kes' must be a whole number of Kenyan shillings.")
+    cfg = {"enabled": bool(req.enabled), "price_kes": int(price), "free_first_event": bool(req.free_first_event)}
     with _PAY_LOCK:
         conn = get_db_conn(); cur = conn.cursor()
         try:
@@ -5971,7 +6102,6 @@ def index():
 
   async function loadClientQueue(force) {
     const box = document.getElementById("clientQueueBody");
-    if (PAY_REF && !payHandled) { payHandled = true; handlePayReturn(); }
     try {
       const res = await fetch("/api/next-events", { cache: "no-store" });
       if (!res.ok) throw new Error("bad response");
@@ -6533,12 +6663,9 @@ def index():
 
 
   // ==========================================================================
-  // Payments: locked event card, Paystack return handling (clients) + Payments & Access card (admin)
+  // Payments: M-Pesa STK Push client flow + Payments & Access card (admin)
   // ==========================================================================
-  const PAY_PARAMS = new URLSearchParams(location.search);
-  const PAY_REF = PAY_PARAMS.get("reference") || PAY_PARAMS.get("trxref") || "";
-  let payHandled = false;
-  let payInfo = { enabled: false, price_kes: 400 };
+  let payInfo = { enabled: false, price_kes: 400, whatsapp: "" };
 
   function lockedCardHtml(ev) {
     const price = Number(payInfo.price_kes).toLocaleString();
@@ -6547,7 +6674,9 @@ def index():
       <h2 style="justify-content:center; font-size:1.25rem;">${esc(FLAG[ev.currency] || "")} ${esc(ev.title)}</h2>
       <p style="font-size:1.6rem; margin:0.6rem 0;">🔒</p>
       <p style="font-size:0.9rem; color:#d1d5db; margin-bottom:0.9rem;">The A&amp;M Research Desk projection and post-release decode for this event are unlocked per event. Your first event is free; after that each event is <strong>KSh ${esc(price)}</strong>, paid by M-Pesa.</p>
-      <button class="btn btn-publish" onclick="payForEvent('${esc(ev.event_id)}')">🔓 Unlock for KSh ${esc(price)} (M-Pesa)</button>
+      <label for="payphone_${esc(ev.event_id)}">M-Pesa phone number</label>
+      <input type="tel" id="payphone_${esc(ev.event_id)}" value="${esc(payInfo.whatsapp || "")}" autocomplete="tel" placeholder="0712345678" />
+      <button class="btn btn-publish" id="paybtn_${esc(ev.event_id)}" onclick="payForEvent('${esc(ev.event_id)}')">Pay KSh ${esc(price)} with M-Pesa</button>
       <button class="btn-outline" style="width:100%; margin-top:0.6rem;" onclick="payCheck('${esc(ev.event_id)}')">I've already paid — check again</button>
       <p id="paymsg_${esc(ev.event_id)}" style="font-size:0.82rem; margin-top:0.6rem; color:var(--gold);"></p>
     </div>`;
@@ -6555,49 +6684,52 @@ def index():
 
   async function payForEvent(id) {
     const msg = document.getElementById("paymsg_" + id);
-    msg.innerText = "Starting your payment...";
-    const { ok, data } = await apiPost("/api/pay/start", { event_id: id });
-    if (!ok) { msg.innerText = errText(data); return; }
-    if (data.already) { loadClientQueue(true); return; }
-    if (typeof data.authorization_url === "string" && data.authorization_url.indexOf("https://") === 0) {
-      msg.innerText = "Taking you to the secure payment page...";
-      window.location.href = data.authorization_url;
-    } else {
-      msg.innerText = "Could not open the payment page. Please try again.";
+    const button = document.getElementById("paybtn_" + id);
+    const phone = document.getElementById("payphone_" + id).value.trim();
+    if (!phone) { msg.innerText = "Enter the phone number registered with M-Pesa."; return; }
+    button.disabled = true;
+    try {
+      msg.innerText = "Starting your payment...";
+      const { ok, data } = await apiPost("/api/pay/start", { event_id: id, phone });
+      if (!ok) { msg.innerText = errText(data); button.disabled = false; return; }
+      if (data.already) { loadClientQueue(true); return; }
+      if (data.pending) {
+        msg.innerText = "Check your phone and enter your M-Pesa PIN.";
+        for (let i = 0; i < 24; i++) {
+          await new Promise(resolve => setTimeout(resolve, 5000));
+          const checked = await apiPost("/api/pay/check", { event_id: id });
+          if (checked.ok && checked.data.unlocked) {
+            msg.innerText = "Payment confirmed. This event is unlocked.";
+            loadClientQueue(true);
+            return;
+          }
+          if (checked.ok && checked.data.checked === 0) {
+            msg.innerText = "M-Pesa did not confirm this payment. If you were charged, contact support with your M-Pesa receipt.";
+            button.disabled = false;
+            return;
+          }
+        }
+        msg.innerText = `Payment is still pending. If you completed the M-Pesa prompt, wait a moment and tap "I've already paid, check again".`;
+      } else {
+        msg.innerText = "Could not start the M-Pesa prompt. Please try again.";
+      }
+    } catch (e) {
+      msg.innerText = "Could not reach the payment service. Please try again.";
     }
+    button.disabled = false;
   }
 
   async function payCheck(id) {
     const msg = document.getElementById("paymsg_" + id);
     msg.innerText = "Checking your payment...";
-    const { ok, data } = await apiPost("/api/pay/check", { event_id: id });
-    if (!ok) { msg.innerText = errText(data); return; }
-    if (data.unlocked) { loadClientQueue(true); return; }
-    msg.innerText = data.checked ? "Your payment has not been confirmed yet. Please wait a minute and try again." : "We could not find a pending payment for this event. If you paid, contact support with your M-Pesa code.";
-  }
-
-  async function handlePayReturn() {
-    const banner = document.getElementById("payBanner");
-    try { window.history.replaceState({}, "", location.pathname); } catch (e) { /* ignore */ }
-    if (!banner) return;
-    banner.innerHTML = `<div class="card"><p style="color:var(--gold);">Confirming your payment...</p></div>`;
-    for (let i = 0; i < 6; i++) {
-      try {
-        const res = await fetch("/api/pay/verify?reference=" + encodeURIComponent(PAY_REF), { cache: "no-store" });
-        const d = res.ok ? await res.json() : null;
-        if (d && d.status === "SUCCESS") {
-          banner.innerHTML = `<div class="card" style="border-color:var(--gold);"><p style="color:var(--gold-bright); font-weight:700;">✅ Payment confirmed. This event is unlocked.</p></div>`;
-          loadClientQueue(true);
-          return;
-        }
-        if (d && d.status === "FAILED") {
-          banner.innerHTML = `<div class="card"><p style="color:var(--red);">The payment did not complete. You have not been charged for this event. Please try again.</p></div>`;
-          return;
-        }
-      } catch (e) { /* try again */ }
-      await new Promise(r => setTimeout(r, 8000));
+    try {
+      const { ok, data } = await apiPost("/api/pay/check", { event_id: id });
+      if (!ok) { msg.innerText = errText(data); return; }
+      if (data.unlocked) { loadClientQueue(true); return; }
+      msg.innerText = data.checked ? "Your payment has not been confirmed yet. Please wait a moment and try again." : "We could not find a pending payment for this event. If you paid, contact support with your M-Pesa receipt.";
+    } catch (e) {
+      msg.innerText = "Could not reach the payment service. Please try again.";
     }
-    banner.innerHTML = `<div class="card"><p style="color:var(--gold);">Your payment is still being confirmed. This page unlocks automatically once it is, or press "I've already paid" in a minute.</p></div>`;
   }
 
   // ---- admin Payments & Access card ----
@@ -6655,7 +6787,7 @@ def index():
       document.getElementById("payEnabled").checked = c.config.enabled;
       document.getElementById("payFree").checked = c.config.free_first_event;
       document.getElementById("payPrice").value = c.config.price_kes;
-      status.innerHTML = `Paystack key: <strong>${c.secret_set ? "set (" + esc(c.mode) + " mode)" : "NOT SET in Render"}</strong> | Webhook secret: <strong>${c.webhook_secret_set ? "set" : "not set"}</strong><br>Webhook address to paste in your Paystack dashboard: <strong>${esc(c.webhook_url)}</strong>`;
+      status.innerHTML = `M-Pesa (Daraja): <strong>${c.daraja_configured ? "configured (" + esc(c.env) + ")" : "NOT CONFIGURED"}</strong><br>Callback URL: <strong>${esc(c.callback_url)}</strong>`;
       const s = p.summary;
       document.getElementById("paySummary").innerText = `Revenue: KSh ${Number(s.revenue_kes).toLocaleString()} | Paid unlocks: ${s.paid_count} | Free unlocks: ${s.free_count} | Admin approvals: ${s.admin_count} | Pending: ${s.pending}`;
       const ev = Object.keys(s.by_event).sort().reverse();
