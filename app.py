@@ -358,6 +358,65 @@ def require_admin(email: str = Depends(current_user)) -> str:
         raise HTTPException(status_code=403, detail="Unauthorized")
     return email
 
+ADMIN_DRAFTS_KEY = "admin_form_drafts"
+MAX_ADMIN_DRAFTS_CHARS = 100_000
+
+@app.get("/api/admin/drafts")
+def get_admin_drafts(response: Response, admin: str = Depends(require_admin)):
+    response.headers["Cache-Control"] = "no-store"
+    conn = get_db_conn()
+    cur = conn.cursor()
+    ph = ph_for(conn)
+    try:
+        cur.execute(f"SELECT setting_value FROM site_settings WHERE setting_key = {ph}", (ADMIN_DRAFTS_KEY,))
+        row = cur.fetchone()
+        if not row:
+            return {"drafts": {}}
+        drafts = json.loads(row["setting_value"])
+        if not isinstance(drafts, dict):
+            raise ValueError("Stored admin drafts are not a JSON object")
+        return {"drafts": drafts}
+    except Exception as e:
+        raise HTTPException(status_code=500, detail=f"Could not load admin drafts: {_first_line(e)}")
+    finally:
+        cur.close()
+        conn.close()
+
+@app.post("/api/admin/drafts")
+async def save_admin_drafts(request: Request, admin: str = Depends(require_admin)):
+    try:
+        drafts = await request.json()
+    except Exception:
+        raise HTTPException(status_code=400, detail="Admin drafts must be a JSON object.")
+    if not isinstance(drafts, dict):
+        raise HTTPException(status_code=400, detail="Admin drafts must be a JSON object.")
+    text = json.dumps(drafts, separators=(",", ":"))
+    if len(text) > MAX_ADMIN_DRAFTS_CHARS:
+        raise HTTPException(status_code=413, detail="Admin drafts are too large to save.")
+    conn = get_db_conn()
+    cur = conn.cursor()
+    try:
+        if is_pg(conn):
+            cur.execute(
+                "INSERT INTO site_settings (setting_key, setting_value) VALUES (%s, %s) "
+                "ON CONFLICT (setting_key) DO UPDATE SET setting_value = EXCLUDED.setting_value",
+                (ADMIN_DRAFTS_KEY, text)
+            )
+        else:
+            cur.execute(
+                "INSERT OR REPLACE INTO site_settings (setting_key, setting_value) VALUES (?, ?)",
+                (ADMIN_DRAFTS_KEY, text)
+            )
+        conn.commit()
+    except Exception as e:
+        conn.rollback()
+        log.exception("Saving admin drafts failed")
+        raise HTTPException(status_code=500, detail=f"Could not save admin drafts: {_first_line(e)}")
+    finally:
+        cur.close()
+        conn.close()
+    return {"status": "ok", "storage": DB_STATUS_MSG}
+
 # ---- simple in-memory rate limiter (resets on restart; fine for a single server) ----
 class RateLimiter:
     def __init__(self):
@@ -441,6 +500,7 @@ class RegisterReq(BaseModel):
     email: str
     whatsapp: str
     password: str
+    referral_code: Optional[str] = None
 
 class LoginReq(BaseModel):
     email: str
@@ -538,6 +598,7 @@ def register_user(req: RegisterReq, request: Request, response: Response):
         cur.close()
         conn.close()
     _record_signup(email, whatsapp, client_ip(request))
+    _record_referral_signup(email, whatsapp, client_ip(request), req.referral_code)
     set_session_cookie(response, email)
     return {"status": "ok", "full_name": full_name, "email": email, "is_admin": email == ADMIN_EMAIL}
 
@@ -835,16 +896,45 @@ def _fetch_cleveland_fed_core_pce():
     )
     response.raise_for_status()
     rows = re.findall(r"<tr\b[^>]*>(.*?)</tr>", response.text, flags=re.IGNORECASE | re.DOTALL)
-    for row in rows:
-        cells = [
-            unescape(re.sub(r"<[^>]+>", " ", cell)).strip()
+    parsed_rows = [
+        [
+            " ".join(unescape(re.sub(r"<[^>]+>", " ", cell)).split())
             for cell in re.findall(r"<t[dh]\b[^>]*>(.*?)</t[dh]>", row, flags=re.IGNORECASE | re.DOTALL)
         ]
-        if len(cells) >= 5 and re.search(r"\b\d{4}\b", cells[0]) and cells[4]:
-            value = float(cells[4])
-            if math.isfinite(value):
-                return value
-    raise ValueError("Cleveland Fed page did not contain a current Core PCE nowcast")
+        for row in rows
+    ]
+    for row_index, headers in enumerate(parsed_rows):
+        normalized_headers = [
+            re.sub(r"[^a-z0-9]+", " ", header.lower()).strip()
+            for header in headers
+        ]
+        cpi_candidates = [
+            (i, header) for i, header in enumerate(normalized_headers)
+            if re.search(r"\bcpi\b", header) and not re.search(r"\bcore\b|\byoy\b|12 month", header)
+        ]
+        core_pce_candidates = [
+            (i, header) for i, header in enumerate(normalized_headers)
+            if re.search(r"\bcore\b", header) and re.search(r"\bpce\b", header)
+            and not re.search(r"\byoy\b|12 month", header)
+        ]
+        if not cpi_candidates or not core_pce_candidates:
+            continue
+        cpi_index = next((i for i, header in cpi_candidates if "mom" in header or "monthly" in header), cpi_candidates[0][0])
+        core_pce_index = next(
+            (i for i, header in core_pce_candidates if "mom" in header or "monthly" in header),
+            core_pce_candidates[0][0],
+        )
+        for cells in parsed_rows[row_index + 1:]:
+            if len(cells) <= max(cpi_index, core_pce_index) or not re.search(r"\b\d{4}\b", cells[0]):
+                continue
+            try:
+                cpi_nowcast = float(cells[cpi_index].replace("%", "").replace(",", "").replace("\u2212", "-"))
+                core_pce_nowcast = float(cells[core_pce_index].replace("%", "").replace(",", "").replace("\u2212", "-"))
+            except ValueError:
+                continue
+            if math.isfinite(cpi_nowcast) and math.isfinite(core_pce_nowcast):
+                return {"cpi_clev": cpi_nowcast, "cleveland_fed_pce": core_pce_nowcast}
+    raise ValueError("Cleveland Fed page did not contain current CPI and Core PCE nowcasts")
 
 def _calendar_surprise(calendar, countries, include_terms, exclude_terms=()):
     for item in calendar:
@@ -924,15 +1014,15 @@ def _calendar_autofetch_inputs(calendar, icsa_delta):
 def autofetch_data(request: Request, user: str = Depends(require_admin)):
     primary_pair = request.query_params.get("primary_pair", "EUR/USD").strip().upper()
     allowed_pairs = {"EUR/USD", "EUR/JPY", "EUR/AUD", "USD/JPY", "XAU/USD", "GBP/CAD", "CAD/JPY",
-                     "USD/CAD", "EUR/CAD", "GBP/AUD"}
+                     "USD/CAD", "EUR/CAD", "GBP/AUD", "GBP/USD"}
     if primary_pair not in allowed_pairs:
         raise HTTPException(status_code=422, detail="'primary_pair' is not supported for auto-fetch.")
     icsa_vals = fetch_fred_obs("ICSA", 6)
     ccsa_vals = fetch_fred_obs("CCSA", 6)
 
-    icsa_delta = round((icsa_vals[0] - icsa_vals[4]) / 1000.0, 1) if len(icsa_vals) >= 5 else -6.0
+    icsa_delta = round((icsa_vals[0] - icsa_vals[4]) / 1000.0, 1) if len(icsa_vals) >= 5 else None
     claims_delta = round((icsa_vals[0] - icsa_vals[4]) / 1000.0, 1) if len(icsa_vals) >= 5 else None
-    ccsa_delta = round((ccsa_vals[0] - ccsa_vals[4]) / 1000.0, 1) if len(ccsa_vals) >= 5 else -18.0
+    ccsa_delta = round((ccsa_vals[0] - ccsa_vals[4]) / 1000.0, 1) if len(ccsa_vals) >= 5 else None
     oil_pct = fetch_wti_oil_pct()
 
     # GBP / EUR energy inputs: Brent crude (daily) and EU natural gas (monthly)
@@ -970,13 +1060,13 @@ def autofetch_data(request: Request, user: str = Depends(require_admin)):
             atr_data = provider_futures["atr"].result()
         if "calendar" in provider_futures:
             calendar_surprises = provider_futures["calendar"].result() or []
-        cleveland_pce = provider_futures["cleveland_pce"].result()
+        cleveland_data = provider_futures["cleveland_pce"].result()
         for key in ("dax", "eurusd", "wti", "iron"):
             market_series[key] = provider_futures[key].result()
 
     auto_inputs = _calendar_autofetch_inputs(calendar_surprises, claims_delta)
-    if cleveland_pce is not None:
-        auto_inputs["cleveland_fed_pce"] = cleveland_pce
+    if cleveland_data is not None:
+        auto_inputs.update(cleveland_data)
     if market_series["dax"] is not None:
         auto_inputs["dax40_3wk_pct"] = market_series["dax"]
     if market_series["eurusd"] is not None:
@@ -986,10 +1076,19 @@ def autofetch_data(request: Request, user: str = Depends(require_admin)):
     if market_series["iron"] is not None:
         auto_inputs["iron_ore_5d_pct_norm"] = round(market_series["iron"] / 3.0, 4)
     source_note = "Live Federal Reserve (FRED API) & WTI Crude Feed" if FRED_API_KEY else "Live Federal Reserve Public CSV & WTI Crude Feed"
+    provider_status = {
+        "FRED": "succeeded" if any((icsa_vals, ccsa_vals, brent, eu_gas)) else "returned empty",
+        "Cleveland Fed": "succeeded" if cleveland_data is not None else "returned empty",
+        "Yahoo Finance": "succeeded" if any(value is not None for value in market_series.values()) else "returned empty",
+        "Twelve Data": "succeeded" if atr_data is not None else "returned empty",
+        "Finnhub": "succeeded" if calendar_surprises else "returned empty",
+    }
     return {
         "source": source_note,
+        "provider_status": provider_status,
         "nfp": {"icsa_change_k": icsa_delta, "ccsa_change_k": ccsa_delta},
-        "cpi": {"gas_oil_pct_change": oil_pct},
+        "cpi": {"gas_oil_pct_change": oil_pct,
+                "cpi_clev": cleveland_data.get("cpi_clev") if cleveland_data else None},
         "gbp": {"uk_gas_petrol_pct": brent_pct},
         "eur": {"ttf_gas_brent_pct": eur_energy_pct},
         "market_data": {
@@ -2714,6 +2813,9 @@ def publish_event(req: PublishEventReq, admin: str = Depends(require_admin)):
             cur.close()
             conn.close()
     log.info("Calendar event published: %s at %s", event_id, record["release_utc"])
+    if record["released"]:
+        signal = record["result"].get("bias") or record["result"].get("signal") or record["result"].get("verdict") or "Signal published"
+        _notify_telegram_release(title, currency, "PROJECTION PUBLISHED", str(signal), event_id)
     return {"status": "ok", "event_id": event_id, "release_utc": record["release_utc"],
             "updated_at": record["updated_at"], "storage": DB_STATUS_MSG}
 
@@ -2752,6 +2854,11 @@ def publish_decode(req: PublishDecodeReq, admin: str = Depends(require_admin)):
             cur.close()
             conn.close()
     log.info("Decoded result published: %s", req.event_id)
+    event = events[req.event_id]
+    _notify_telegram_release(
+        event.get("title", req.event_id), event.get("currency", ""), "POST-RELEASE DECODE",
+        verdict, req.event_id,
+    )
     return {"status": "ok", "event_id": req.event_id}
 
 @app.delete("/api/admin/publish-event/{event_id}")
@@ -2800,6 +2907,7 @@ def next_events(request: Request, response: Response, user: str = Depends(curren
     finally:
         cur.close()
         conn.close()
+    referral = {} if is_admin else _referral_profile(user, _base_url(request))
     now = datetime.now(timezone.utc)
     rows = []
     for ev in events.values():
@@ -2829,7 +2937,7 @@ def next_events(request: Request, response: Response, user: str = Depends(curren
     live = [(r, ev) for r, ev in rows
             if ev.get("active") and (now - r).total_seconds() <= EVENT_WINDOW_SECONDS]
     if not live:
-        return {"server_time": server_time, "next_date": None, "events": []}
+        return {"server_time": server_time, "next_date": None, "events": [], **referral}
     next_date = live[0][0].strftime("%Y-%m-%d")
     todays = [shape(ev) for r, ev in live if r.strftime("%Y-%m-%d") == next_date]
     if pay_cfg and pay_cfg["enabled"]:
@@ -2845,11 +2953,17 @@ def next_events(request: Request, response: Response, user: str = Depends(curren
                 free_used = True
                 e["locked"] = False
                 continue
+            referral_grant = _try_referral_grant(user, e)
+            if referral_grant is not False:
+                if referral_grant:
+                    referral["referral_credits"] = max(0, referral.get("referral_credits", 0) - 1)
+                e["locked"] = False
+                continue
             e["locked"] = True
             e["result"], e["decoded"], e["inputs"] = None, None, {}
     return {"server_time": server_time, "next_date": next_date, "events": todays,
             "payments": {"enabled": bool(pay_cfg and pay_cfg["enabled"]), "price_kes": (pay_cfg or PAY_CFG_DEFAULT)["price_kes"],
-                         "whatsapp": payment_phone}}
+                         "whatsapp": payment_phone}, **referral}
 
 # ---------------------------------------------------------------------------
 # Eurozone CPI Post-Release Decoder v2 + admin ledger / calibration
@@ -3266,6 +3380,9 @@ def publish_cpi_decode(req: PublishCPIDecodeReq, admin: str = Depends(require_ad
         finally:
             cur.close(); conn.close()
     log.info("CPI decode published and ledgered: %s", req.event_id)
+    _notify_telegram_release(
+        "Eurozone CPI", "EUR", "POST-RELEASE DECODE", res["label"], req.event_id
+    )
     return {"status": "ok", "label": res["label"]}
 
 class CPILogReq(BaseModel):
@@ -3563,6 +3680,9 @@ DARAJA_PASSKEY = os.getenv("DARAJA_PASSKEY", "").strip()
 DARAJA_TRANSACTION_TYPE = os.getenv("DARAJA_TRANSACTION_TYPE", "CustomerPayBillOnline").strip()
 DARAJA_CALLBACK_SECRET = os.getenv("DARAJA_CALLBACK_SECRET", "").strip()
 PUBLIC_BASE_URL = os.getenv("PUBLIC_BASE_URL", "").strip().rstrip("/")
+TELEGRAM_BOT_TOKEN = os.getenv("TELEGRAM_BOT_TOKEN", "").strip()
+TELEGRAM_CHAT_ID = os.getenv("TELEGRAM_CHAT_ID", "").strip()
+_TELEGRAM_EXECUTOR = ThreadPoolExecutor(max_workers=2)
 DARAJA_BASE_URL = {
     "sandbox": "https://sandbox.safaricom.co.ke",
     "production": "https://api.safaricom.co.ke",
@@ -3581,6 +3701,7 @@ PAY_CFG_DEFAULT = {"enabled": False, "price_kes": 400, "free_first_event": True}
 PAY_MAX_PAYMENTS = 6000
 PAY_STORE_CHARS = 5_000_000
 _PAY_LOCK = threading.Lock()
+REFERRAL_LEDGER_KEY = "referral_ledger"
 
 DISPOSABLE_DOMAINS = {
     "mailinator.com", "guerrillamail.com", "guerrillamail.net", "guerrillamail.org", "10minutemail.com",
@@ -3626,6 +3747,199 @@ def _record_signup(email: str, whatsapp: str, ip: str):
                 cur.close(); conn.close()
     except Exception:
         log.exception("Could not record sign-up details")
+
+def _referral_code(email: str) -> str:
+    return "am" + hashlib.sha256(email.strip().lower().encode("utf-8")).hexdigest()[:6]
+
+def _referral_ledger_read(cur, ph) -> dict:
+    data = _setting_get(cur, ph, REFERRAL_LEDGER_KEY)
+    if not isinstance(data, dict):
+        data = {}
+    for key in ("codes", "attributions", "credits", "awarded"):
+        if not isinstance(data.get(key), dict):
+            data[key] = {}
+    return data
+
+def _record_referral_signup(email: str, whatsapp: str, ip: str, referral_code: Optional[str]):
+    email = email.strip().lower()
+    referral_code = (referral_code or "").strip().lower()
+    if referral_code and not re.fullmatch(r"am[0-9a-f]{6}", referral_code):
+        log.info("Ignoring malformed referral code during registration.")
+        referral_code = ""
+    try:
+        with _PAY_LOCK:
+            conn = get_db_conn(); cur = conn.cursor()
+            try:
+                ph = ph_for(conn)
+                ledger = _referral_ledger_read(cur, ph)
+                codes = ledger["codes"]
+                codes[email] = _referral_code(email)
+                ledger["credits"].setdefault(email, 0)
+                if referral_code:
+                    cur.execute("SELECT email, whatsapp FROM users")
+                    referrer_row = next(
+                        (row for row in cur.fetchall() if _referral_code(row["email"]) == referral_code),
+                        None,
+                    )
+                    if referrer_row:
+                        referrer = referrer_row["email"].strip().lower()
+                        codes[referrer] = referral_code
+                        signup_meta = _setting_get(cur, ph, SIGNUP_META_KEY) or {}
+                        ref_meta = signup_meta.get(referrer, {})
+                        referrer_phone = _phone_key(referrer_row["whatsapp"])
+                        referred_meta = {
+                            "ip": ip, "phone": _phone_key(whatsapp), "norm": _norm_email(email)
+                        }
+                        same_identity = (
+                            referrer == email
+                            or _norm_email(referrer) == referred_meta["norm"]
+                            or (referrer_phone and referred_meta["phone"] and
+                                referrer_phone == referred_meta["phone"])
+                            or (ref_meta.get("norm") and ref_meta.get("norm") == referred_meta["norm"])
+                            or (ref_meta.get("phone") and referred_meta["phone"] and
+                                ref_meta.get("phone") == referred_meta["phone"])
+                            or (ref_meta.get("ip") not in (None, "", "unknown") and ip not in ("", "unknown") and
+                                ref_meta.get("ip") == ip)
+                        )
+                        if not same_identity and email not in ledger["attributions"]:
+                            ledger["attributions"][email] = {
+                                "referrer": referrer, "code": referral_code, "status": "PENDING",
+                                "created_at": _utc_iso(),
+                            }
+                _setting_set(conn, cur, REFERRAL_LEDGER_KEY, ledger, PAY_STORE_CHARS)
+                conn.commit()
+            finally:
+                cur.close(); conn.close()
+    except Exception:
+        log.exception("Could not save referral attribution")
+
+def _referral_profile(email: str, base_url: str) -> dict:
+    email = email.strip().lower()
+    with _PAY_LOCK:
+        conn = get_db_conn(); cur = conn.cursor()
+        try:
+            ph = ph_for(conn)
+            ledger = _referral_ledger_read(cur, ph)
+            code = _referral_code(email)
+            changed = ledger["codes"].get(email) != code
+            ledger["codes"][email] = code
+            if email not in ledger["credits"]:
+                ledger["credits"][email] = 0
+                changed = True
+            credits = ledger["credits"].get(email, 0)
+            if isinstance(credits, bool) or not isinstance(credits, int) or credits < 0:
+                credits = 0
+                ledger["credits"][email] = credits
+                changed = True
+            if changed:
+                _setting_set(conn, cur, REFERRAL_LEDGER_KEY, ledger, PAY_STORE_CHARS)
+                conn.commit()
+            return {
+                "referral_code": code,
+                "referral_link": f"{base_url.rstrip('/')}/?ref={code}",
+                "referral_credits": credits,
+            }
+        finally:
+            cur.close(); conn.close()
+
+def _try_referral_grant(email: str, ev: dict) -> Optional[bool]:
+    """Consume one earned referral credit and grant the event in one locked transaction."""
+    email = email.strip().lower()
+    with _PAY_LOCK:
+        conn = get_db_conn(); cur = conn.cursor()
+        try:
+            ph = ph_for(conn)
+            ekey = _event_key(ev)
+            grants = _grants_read(cur, ph, email)
+            if ekey in grants:
+                return None
+            ledger = _referral_ledger_read(cur, ph)
+            credits = ledger["credits"].get(email, 0)
+            if isinstance(credits, bool) or not isinstance(credits, int) or credits < 1:
+                return False
+            now = _utc_iso()
+            ledger["credits"][email] = credits - 1
+            _grant_access(conn, cur, ph, email, ekey, {
+                "type": "REFERRAL", "at": now, "event_id": ev.get("event_id")
+            })
+            _setting_set(conn, cur, REFERRAL_LEDGER_KEY, ledger, PAY_STORE_CHARS)
+            conn.commit()
+            return True
+        except Exception:
+            conn.rollback()
+            log.exception("Referral event grant failed")
+            return False
+        finally:
+            cur.close(); conn.close()
+
+def _award_referral_credit(conn, cur, ph, referred_email: str, now: str):
+    referred_email = referred_email.strip().lower()
+    ledger = _referral_ledger_read(cur, ph)
+    attribution = ledger["attributions"].get(referred_email)
+    if not isinstance(attribution, dict) or attribution.get("status") != "PENDING":
+        return
+    referrer = str(attribution.get("referrer", "")).strip().lower()
+    signup_meta = _setting_get(cur, ph, SIGNUP_META_KEY) or {}
+    ref_meta = signup_meta.get(referrer, {})
+    referred_meta = signup_meta.get(referred_email, {})
+    cur.execute(f"SELECT whatsapp FROM users WHERE email = {ph}", (referrer,))
+    referrer_row = cur.fetchone()
+    cur.execute(f"SELECT whatsapp FROM users WHERE email = {ph}", (referred_email,))
+    referred_row = cur.fetchone()
+    referrer_phone = _phone_key(referrer_row["whatsapp"]) if referrer_row else ""
+    referred_phone = _phone_key(referred_row["whatsapp"]) if referred_row else ""
+    same_identity = (
+        not referrer or referrer == referred_email
+        or _norm_email(referrer) == _norm_email(referred_email)
+        or (referrer_phone and referred_phone and referrer_phone == referred_phone)
+        or (ref_meta.get("norm") and ref_meta.get("norm") == referred_meta.get("norm"))
+        or (ref_meta.get("phone") and referred_meta.get("phone") and ref_meta.get("phone") == referred_meta.get("phone"))
+        or (ref_meta.get("ip") not in (None, "", "unknown") and
+            referred_meta.get("ip") not in (None, "", "unknown") and
+            ref_meta.get("ip") == referred_meta.get("ip"))
+    )
+    attribution["status"] = "BLOCKED" if same_identity else "CREDITED"
+    attribution["completed_at"] = now
+    if same_identity:
+        attribution["reason"] = "matching account identity"
+    else:
+        current = ledger["credits"].get(referrer, 0)
+        if isinstance(current, bool) or not isinstance(current, int) or current < 0:
+            current = 0
+        ledger["credits"][referrer] = current + 1
+        ledger["awarded"][referred_email] = {"referrer": referrer, "at": now}
+    _setting_set(conn, cur, REFERRAL_LEDGER_KEY, ledger, PAY_STORE_CHARS)
+
+def _send_telegram_release(title: str, currency: str, stage: str, bias_or_verdict: str, event_id: str):
+    if not (TELEGRAM_BOT_TOKEN and TELEGRAM_CHAT_ID):
+        return
+    url = f"{PUBLIC_BASE_URL}/?event={event_id}" if PUBLIC_BASE_URL else f"/?event={event_id}"
+    message = (
+        f"🏛️ A&M Group Release Alert\n"
+        f"Event: {currency} — {title}\n"
+        f"Stage: {stage}\n"
+        f"Signal: {bias_or_verdict}\n"
+        f"Open terminal: {url}"
+    )
+    try:
+        response = requests.post(
+            f"https://api.telegram.org/bot{TELEGRAM_BOT_TOKEN}/sendMessage",
+            json={"chat_id": TELEGRAM_CHAT_ID, "text": message, "disable_web_page_preview": True},
+            timeout=5,
+        )
+        response.raise_for_status()
+    except Exception:
+        log.warning("Telegram release alert could not be delivered for %s.", event_id)
+
+def _notify_telegram_release(title: str, currency: str, stage: str, bias_or_verdict: str, event_id: str = ""):
+    if not (TELEGRAM_BOT_TOKEN and TELEGRAM_CHAT_ID):
+        return
+    try:
+        _TELEGRAM_EXECUTOR.submit(
+            _send_telegram_release, title, currency, stage, bias_or_verdict, event_id
+        )
+    except Exception:
+        log.warning("Telegram release alert could not be queued for %s.", event_id)
 
 def _pay_cfg_read(cur, ph):
     cfg = dict(PAY_CFG_DEFAULT)
@@ -3946,6 +4260,14 @@ def _fulfil_payment(reference: str, callback_amount=None, callback_receipt=None)
                 })
                 _grant_access(conn, cur, ph, rec["email"], rec["event_key"], {"type": "PAID", "at": now, "reference": reference})
                 _setting_set(conn, cur, PAY_PAYMENTS_KEY, payments, PAY_STORE_CHARS)
+                cur.execute("SAVEPOINT referral_credit_award")
+                try:
+                    _award_referral_credit(conn, cur, ph, rec["email"], now)
+                except Exception:
+                    cur.execute("ROLLBACK TO SAVEPOINT referral_credit_award")
+                    log.exception("Referral credit could not be awarded after the paid unlock.")
+                finally:
+                    cur.execute("RELEASE SAVEPOINT referral_credit_award")
                 conn.commit()
         except Exception:
             conn.rollback(); log.exception("Unlocking after payment failed")
@@ -4285,6 +4607,31 @@ def index():
   .pill.trap { color: #fbbf24; border-color: #fbbf24; }
   .sched-box { border-color: var(--gold); }
   .sched-box input[type="datetime-local"] { width: 100%; background: #04140f; border: 1px solid var(--border); color: #fff; padding: 0.5rem; border-radius: 6px; font-size: 0.9rem; color-scheme: dark; }
+  body { background: radial-gradient(ellipse at 12% 0%, rgba(212,175,55,0.08), transparent 35%), var(--bg); font-variant-numeric: tabular-nums; }
+  .card { background: linear-gradient(145deg, rgba(14,48,38,0.96), rgba(7,31,24,0.96)); border-color: rgba(212,175,55,0.2); box-shadow: 0 12px 32px rgba(0,0,0,0.16); backdrop-filter: blur(8px); }
+  .auth-wrap, .verdict-box, .decoder-box { backdrop-filter: blur(8px); }
+  .signal-pill { display:inline-flex; align-items:center; border-radius:999px; padding:0.25rem 0.65rem; border:1px solid currentColor; font-size:0.78rem; font-weight:900; }
+  .signal-pill.bull { color:#34d399; background:rgba(16,185,129,0.1); }
+  .signal-pill.bear { color:#f87171; background:rgba(239,68,68,0.1); }
+  .signal-pill.neut { color:#fbbf24; background:rgba(245,158,11,0.1); }
+  .conviction-track { height:5px; background:#16372d; border-radius:99px; overflow:hidden; margin-top:0.55rem; }
+  .conviction-fill { height:100%; background:linear-gradient(90deg,var(--gold),var(--gold-bright)); border-radius:inherit; }
+  .live-window-banner { display:flex; justify-content:space-between; align-items:center; flex-wrap:wrap; gap:0.7rem; border:1px solid var(--amber); background:rgba(120,74,7,0.2); border-radius:10px; padding:0.75rem 1rem; margin-bottom:0.9rem; }
+  .spread-warning { color:#fbbf24; background:rgba(120,74,7,0.18); border:1px solid rgba(245,158,11,0.45); border-radius:7px; padding:0.45rem 0.65rem; font-size:0.8rem; margin:0.5rem 0; }
+  .client-tools { display:grid; grid-template-columns:1.2fr 1fr; gap:0.8rem; margin-bottom:1rem; }
+  .referral-card, .risk-bar { border:1px solid rgba(212,175,55,0.35); background:rgba(7,31,24,0.92); border-radius:10px; padding:0.8rem; }
+  .risk-bar { display:flex; align-items:end; flex-wrap:wrap; gap:0.6rem; }
+  .risk-bar label { margin-bottom:0.15rem; }
+  .risk-bar input { width:8rem !important; }
+  .mt5-actions { display:flex; flex-wrap:wrap; align-items:center; gap:0.3rem; margin-top:0.35rem; }
+  .mini-copy { background:transparent; color:var(--gold-bright); border:1px solid var(--border); border-radius:5px; padding:0.18rem 0.35rem; font-size:0.68rem; cursor:pointer; }
+  .lot-estimate { color:var(--muted); font-size:0.7rem; }
+  .payment-steps { display:flex; justify-content:space-between; gap:0.25rem; margin:0.8rem 0; }
+  .payment-step { flex:1; text-align:center; border:1px solid var(--border); border-radius:7px; padding:0.4rem 0.2rem; color:var(--muted); font-size:0.7rem; }
+  .payment-step.active { color:var(--gold-bright); border-color:var(--gold); background:rgba(212,175,55,0.1); }
+  .payment-step.complete { color:#34d399; border-color:#34d399; }
+  .event-focus { outline:2px solid var(--gold-bright); box-shadow:0 0 0 5px rgba(243,207,101,0.16), 0 0 28px rgba(212,175,55,0.18); }
+  @media (max-width:680px) { body { padding:0.7rem; } .client-tools { grid-template-columns:1fr; } .risk-bar input { width:7rem !important; } .card { padding:1rem; } }
   #clientQueue { display: none; }
   .client-mode #clientQueue { display: block; }
   .client-mode .grid, .client-mode #tabsRow, .client-mode #curFilter, .client-mode #fetchStatus { display: none !important; }
@@ -4385,6 +4732,11 @@ def index():
       <button class="btn desk-only" id="autoFetchBtn" onclick="autoFetch()">⚡ Auto-Fetch Latest Fed &amp; Oil Data</button>
     </div>
     <p id="fetchStatus" class="desk-only" style="font-size:0.8rem; color:var(--gold); margin-bottom:1rem;"></p>
+    <p id="adminDraftStatus" class="desk-only" aria-live="polite" style="font-size:0.72rem; color:var(--muted); margin:-0.7rem 0 0.8rem;"></p>
+    <div id="liveWindowBanner" class="desk-only live-window-banner hidden" role="status">
+      <div><strong>🔔 LIVE RELEASE WINDOW</strong><div id="liveWindowText" style="font-size:0.82rem; color:var(--muted);"></div></div>
+      <button class="btn-outline" onclick="openLiveWindowDecoder()">Open quick decoder</button>
+    </div>
 
     <div id="viewNFP" class="grid">
       <div class="card desk-only" id="nfpInputCard">
@@ -4750,6 +5102,19 @@ def index():
 
     <div id="clientQueue" class="client-only">
       <h2 style="margin-bottom:0.75rem;"><span>⏳ Next Scheduled Release</span></h2>
+      <div class="client-tools">
+        <div class="referral-card">
+          <strong>🎁 Refer a Trader — Get 1 Free Event</strong>
+          <p style="font-size:0.78rem; color:var(--muted); margin:0.25rem 0 0.5rem;">Available credits: <strong id="referralCreditCount">0</strong></p>
+          <button class="btn-outline" onclick="copyInviteLink()">Copy Invite Link</button>
+        </div>
+        <div class="risk-bar">
+          <div><label for="clientBalance">Account Balance ($)</label><input id="clientBalance" type="number" min="1" step="100" value="10000" /></div>
+          <div><label for="clientRisk">Risk (%)</label><input id="clientRisk" type="number" min="0.01" max="10" step="0.1" value="1" /></div>
+          <button class="btn-outline" id="signalAlertBtn" onclick="toggleSignalAlerts()">🔔 Alert Me on Signal: Off</button>
+          <small style="width:100%; color:var(--muted);">Lot sizes are estimates; verify your broker's contract size.</small>
+        </div>
+      </div>
       <div id="payBanner"></div>
       <div id="clientQueueBody"><div class="card"><p style="color:var(--muted);">Loading the next event...</p></div></div>
     </div>
@@ -4759,6 +5124,11 @@ def index():
 <script>
   let isRegister = false;
   let currentUser = JSON.parse(localStorage.getItem("am_user") || "null");
+  const initialUrlParams = new URLSearchParams(location.search);
+  const requestedEventId = initialUrlParams.get("event") || "";
+  let focusedEventId = "";
+  const initialReferralCode = (initialUrlParams.get("ref") || "").trim().toLowerCase();
+  if (/^am[0-9a-f]{6}$/.test(initialReferralCode)) localStorage.setItem("am_ref", initialReferralCode);
 
   function renderLogo(src) {
     if (!src) return;
@@ -4876,6 +5246,10 @@ def index():
     const body = isRegister
       ? { full_name: document.getElementById("regName").value.trim(), whatsapp: document.getElementById("regPhone").value.trim(), email, password }
       : { email, password };
+    if (isRegister) {
+      const referralCode = localStorage.getItem("am_ref");
+      if (referralCode && /^am[0-9a-f]{6}$/.test(referralCode)) body.referral_code = referralCode;
+    }
 
     const res = await fetch(url, { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify(body) });
     const data = await res.json();
@@ -4883,10 +5257,117 @@ def index():
 
     currentUser = data;
     localStorage.setItem("am_user", JSON.stringify(data));
-    enterTerminal();
+    await enterTerminal();
   }
 
-  function enterTerminal() {
+  const ADMIN_DRAFTS_STORAGE_KEY = "am_admin_drafts";
+  let draftSyncTimer = null;
+
+  function draftControls() {
+    return Array.from(document.querySelectorAll("#appSection input, #appSection select, #appSection textarea"))
+      .filter(el => el.id && !el.closest("#clientQueue") &&
+        !["button", "submit", "reset", "file", "password"].includes((el.type || "").toLowerCase()));
+  }
+
+  function collectAdminDrafts() {
+    const drafts = {};
+    draftControls().forEach(el => {
+      drafts[el.id] = (el.type === "checkbox" || el.type === "radio")
+        ? { value: el.value, checked: el.checked }
+        : { value: el.value };
+    });
+    return drafts;
+  }
+
+  function setDraftStatus(message) {
+    const status = document.getElementById("adminDraftStatus");
+    if (status) status.innerText = message;
+  }
+
+  async function saveAdminDraftsNow(showSaved = true) {
+    clearTimeout(draftSyncTimer);
+    if (!currentUser || !currentUser.is_admin) return;
+    const drafts = collectAdminDrafts();
+    localStorage.setItem(ADMIN_DRAFTS_STORAGE_KEY, JSON.stringify(drafts));
+    try {
+      const res = await fetch("/api/admin/drafts", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify(drafts)
+      });
+      const data = await res.json().catch(() => ({}));
+      if (!res.ok) {
+        throw new Error(data.detail || "Could not save admin drafts.");
+      }
+      if (showSaved) {
+        setDraftStatus(data.storage && !data.storage.includes("Permanent")
+          ? "Saved to temporary storage; local backup kept." : "Saved to database");
+      }
+    } catch (err) {
+      setDraftStatus("Could not save to database; local backup kept.");
+      throw err;
+    }
+  }
+
+  async function restoreAdminDrafts() {
+    let localDrafts = {};
+    try {
+      const stored = JSON.parse(localStorage.getItem(ADMIN_DRAFTS_STORAGE_KEY) || "{}");
+      if (stored && typeof stored === "object" && !Array.isArray(stored)) localDrafts = stored;
+    } catch (err) {
+      console.warn("Could not read the local admin draft backup.", err);
+    }
+    let databaseDrafts = {};
+    let databaseAvailable = false;
+    try {
+      const res = await fetch("/api/admin/drafts", { cache: "no-store" });
+      if (!res.ok) throw new Error("Could not load admin drafts.");
+      const data = await res.json();
+      databaseDrafts = data.drafts && typeof data.drafts === "object" && !Array.isArray(data.drafts)
+        ? data.drafts : {};
+      databaseAvailable = true;
+    } catch (err) {
+      console.warn("Could not restore admin drafts from the database.", err);
+    }
+    const drafts = { ...databaseDrafts, ...localDrafts };
+    draftControls().forEach(el => {
+      if (!Object.prototype.hasOwnProperty.call(drafts, el.id)) return;
+      const saved = drafts[el.id];
+      if (saved && typeof saved === "object" && !Array.isArray(saved)) {
+        if (Object.prototype.hasOwnProperty.call(saved, "value")) el.value = saved.value;
+        if ((el.type === "checkbox" || el.type === "radio") &&
+            Object.prototype.hasOwnProperty.call(saved, "checked")) el.checked = !!saved.checked;
+      } else {
+        el.value = saved;
+      }
+    });
+    localStorage.setItem(ADMIN_DRAFTS_STORAGE_KEY, JSON.stringify(drafts));
+    if (Object.keys(drafts).length) {
+      setDraftStatus(databaseAvailable ? "Restored saved inputs" : "Restored local backup");
+      if (databaseAvailable) {
+        try { await saveAdminDraftsNow(false); }
+        catch (err) { console.warn("Could not sync restored admin drafts.", err); }
+      }
+    }
+  }
+
+  function handleAdminDraftChange(event) {
+    if (!currentUser || !currentUser.is_admin) return;
+    const control = event.target;
+    if (!control || !control.matches("input, select, textarea") || !control.id ||
+        control.closest("#clientQueue") ||
+        ["button", "submit", "reset", "file", "password"].includes((control.type || "").toLowerCase())) return;
+    localStorage.setItem(ADMIN_DRAFTS_STORAGE_KEY, JSON.stringify(collectAdminDrafts()));
+    clearTimeout(draftSyncTimer);
+    draftSyncTimer = setTimeout(() => {
+      saveAdminDraftsNow().catch(err => console.warn("Could not sync admin drafts.", err));
+    }, 1500);
+  }
+
+  document.getElementById("appSection").addEventListener("input", handleAdminDraftChange, true);
+  document.getElementById("appSection").addEventListener("change", handleAdminDraftChange, true);
+
+  async function enterTerminal() {
     if (!currentUser) return;
     document.getElementById("authSection").classList.add("hidden");
     document.getElementById("appSection").classList.remove("hidden");
@@ -4896,6 +5377,7 @@ def index():
       document.getElementById("previewBtn").classList.remove("hidden");
       setupV2Desk();
       setMode("desk");
+      await restoreAdminDrafts();
       calcNFP();
       calcCPI();
     } else {
@@ -4947,6 +5429,7 @@ def index():
       });
       const activeMod = activeKey && MODS[activeKey];
       let primaryPair = "EUR/USD";
+      if (activeKey === "GBP_CPI" || activeKey === "GBP_JOBS_V3") primaryPair = "GBP/USD";
       if (NEW_CATALYST_KEYS.includes(activeKey)) {
         if (activeMod.cur === "USD") primaryPair = "USD/JPY";
         if (activeMod.cur === "EUR") primaryPair = "EUR/AUD";
@@ -4957,26 +5440,34 @@ def index():
         const pairSelect = activeMod.selects.find(s => s[0] === "primary_pair");
         if (pairSelect) primaryPair = document.getElementById(`${activeMod.prefix}_primary_pair`).value;
       }
-      if (activeMod && activeMod.checks.some(c => c[0] === "competing_usd_news") &&
+      if (activeMod && activeMod.checks && activeMod.checks.some(c => c[0] === "competing_usd_news") &&
           document.getElementById(`${activeMod.prefix}_competing_usd_news`).checked) primaryPair = "EUR/JPY";
-      if (activeMod && activeMod.checks.some(c => c[0] === "co_release_us_news") &&
+      if (activeMod && activeMod.checks && activeMod.checks.some(c => c[0] === "co_release_us_news") &&
           document.getElementById(`${activeMod.prefix}_co_release_us_news`).checked) primaryPair = "CAD/JPY";
-      if (activeMod && activeMod.checks.some(c => c[0] === "co_release_us_nfp") &&
+      if (activeMod && activeMod.checks && activeMod.checks.some(c => c[0] === "co_release_us_nfp") &&
           document.getElementById(`${activeMod.prefix}_co_release_us_nfp`).checked) primaryPair = "CAD/JPY";
       const res = await fetch(`/api/autofetch?primary_pair=${encodeURIComponent(primaryPair)}`, { signal: controller.signal });
       if (!res.ok) throw new Error("Server error");
       const data = await res.json();
-      document.getElementById("nfp_icsa").value = data.nfp.icsa_change_k;
-      document.getElementById("nfp_ccsa").value = data.nfp.ccsa_change_k;
-      document.getElementById("cpi_gas").value = data.cpi.gas_oil_pct_change;
-      document.getElementById("ppi_gas").value = data.cpi.gas_oil_pct_change;
+      if (data.nfp.icsa_change_k !== null && data.nfp.icsa_change_k !== undefined)
+        document.getElementById("nfp_icsa").value = data.nfp.icsa_change_k;
+      if (data.nfp.ccsa_change_k !== null && data.nfp.ccsa_change_k !== undefined)
+        document.getElementById("nfp_ccsa").value = data.nfp.ccsa_change_k;
+      if (data.cpi.gas_oil_pct_change !== null && data.cpi.gas_oil_pct_change !== undefined) {
+        document.getElementById("cpi_gas").value = data.cpi.gas_oil_pct_change;
+        document.getElementById("ppi_gas").value = data.cpi.gas_oil_pct_change;
+      }
+      if (data.cpi.cpi_clev !== null && data.cpi.cpi_clev !== undefined)
+        document.getElementById("cpi_clev").value = data.cpi.cpi_clev;
       if (data.gbp) {
         const g = document.getElementById("gbpcpi_uk_gas_petrol_pct");
-        if (g) g.value = data.gbp.uk_gas_petrol_pct;
+        if (g && data.gbp.uk_gas_petrol_pct !== null && data.gbp.uk_gas_petrol_pct !== undefined)
+          g.value = data.gbp.uk_gas_petrol_pct;
       }
       if (data.eur) {
         const e = document.getElementById("eurcpi_ttf_gas_brent_pct");
-        if (e) e.value = data.eur.ttf_gas_brent_pct;
+        if (e && data.eur.ttf_gas_brent_pct !== null && data.eur.ttf_gas_brent_pct !== undefined)
+          e.value = data.eur.ttf_gas_brent_pct;
       }
       const autoInputs = data.auto_inputs || {};
       NEW_CATALYST_KEYS.forEach(key => {
@@ -4985,7 +5476,8 @@ def index():
           if (!AUTO_FETCH_FIELD_KEYS.has(field[0])) return;
           const input = document.getElementById(`${mod.prefix}_${field[0]}`);
           const badge = document.getElementById(`autoBadge_${mod.prefix}_${field[0]}`);
-          if (Object.prototype.hasOwnProperty.call(autoInputs, field[0]) && input) {
+          if (Object.prototype.hasOwnProperty.call(autoInputs, field[0]) &&
+              autoInputs[field[0]] !== null && autoInputs[field[0]] !== undefined && input) {
             input.value = autoInputs[field[0]];
             if (badge) badge.innerText = "Auto-fetched";
           } else if (badge) badge.innerText = "Manual";
@@ -5002,15 +5494,19 @@ def index():
           }
         }
       }
-      if (loadedTab.GBP_CPI) calcGeneric("GBP_CPI");
-      if (loadedTab.EUR_CPI) calcGeneric("EUR_CPI");
-      status.innerText = `✅ Updated from: ${data.source}`;
-      await calcNFP();
-      await calcCPI();
-      ppiLoaded = true;
-      await calcPPI();
+      await saveAdminDraftsNow();
+      const providerSummary = Object.entries(data.provider_status || {})
+        .map(([provider, result]) => `${provider}: ${result}`).join(" | ");
+      status.innerText = `✅ Updated from: ${data.source}${providerSummary ? ` | ${providerSummary}` : ""}`;
+      if (loadedTab[activeKey]) {
+        if (activeKey === "USD_NFP") await calcNFP();
+        else if (activeKey === "USD_CPI") await calcCPI();
+        else if (activeKey === "USD_PPI") { ppiLoaded = true; await calcPPI(); }
+        else if (activeKey === "USD_FOMC") await calcFOMC();
+        else if (activeMod) await calcGeneric(activeKey);
+      }
     } catch (err) {
-      status.innerText = "⚠️ Live feed timed out — existing values kept. You can calculate normally.";
+      status.innerText = `⚠️ Auto-Fetch did not complete: ${err.message || "unknown error"}. Check the saved inputs and try again.`;
     } finally {
       clearTimeout(timer);
       btn.disabled = false;
@@ -5124,15 +5620,102 @@ def index():
     return (data && typeof data.detail === "string") ? data.detail : "Please check the inputs and try again.";
   }
 
-  function pairRows(pairs) {
+  let clientRisk = { balance: 10000, risk: 1 };
+  let referralProfile = { referral_link: "" };
+  let signalAudioContext = null;
+
+  function initializeClientPreferences() {
+    try {
+      const saved = JSON.parse(localStorage.getItem("am_risk_settings") || "{}");
+      if (Number.isFinite(Number(saved.balance)) && Number(saved.balance) > 0) clientRisk.balance = Number(saved.balance);
+      if (Number.isFinite(Number(saved.risk)) && Number(saved.risk) > 0 && Number(saved.risk) <= 10)
+        clientRisk.risk = Number(saved.risk);
+    } catch (err) {
+      console.warn("Could not read saved account risk settings.", err);
+    }
+    document.getElementById("clientBalance").value = clientRisk.balance;
+    document.getElementById("clientRisk").value = clientRisk.risk;
+    ["clientBalance", "clientRisk"].forEach(id => document.getElementById(id).addEventListener("input", () => {
+      const balance = Number(document.getElementById("clientBalance").value);
+      const risk = Number(document.getElementById("clientRisk").value);
+      if (Number.isFinite(balance) && balance > 0 && Number.isFinite(risk) && risk > 0 && risk <= 10) {
+        clientRisk = { balance, risk };
+        localStorage.setItem("am_risk_settings", JSON.stringify(clientRisk));
+        refreshClientLots();
+      }
+    }));
+    updateSignalAlertButton();
+  }
+
+  function estimateLot(pair, stopPips) {
+    const stop = Number(stopPips);
+    if (!Number.isFinite(stop) || stop <= 0) return null;
+    const pipValueUsd = String(pair).indexOf("XAU") >= 0 ? 1 :
+      String(pair).endsWith("/JPY") ? 6.7 : 10;
+    return clientRisk.balance * (clientRisk.risk / 100) / (stop * pipValueUsd);
+  }
+
+  function refreshClientLots() {
+    document.querySelectorAll(".lot-estimate").forEach(el => {
+      const lot = estimateLot(el.dataset.pair, el.dataset.stop);
+      el.innerText = `Est. Lot: ${lot === null ? "—" : lot.toFixed(2)}`;
+    });
+  }
+
+  async function copyText(text) {
+    try {
+      if (navigator.clipboard && window.isSecureContext) {
+        await navigator.clipboard.writeText(text);
+      } else {
+        const area = document.createElement("textarea");
+        area.value = text;
+        area.style.position = "fixed";
+        area.style.opacity = "0";
+        document.body.appendChild(area);
+        area.select();
+        const copied = document.execCommand("copy");
+        area.remove();
+        if (!copied) throw new Error("Clipboard access was denied.");
+      }
+    } catch (err) {
+      console.warn("Could not copy to clipboard.", err);
+      alert("Copy failed. Please select and copy the text manually.");
+    }
+  }
+
+  function copyMt5Value(button) {
+    const kind = button.dataset.copyKind;
+    const pair = button.dataset.pair || "";
+    if (kind === "LOT") {
+      const lot = estimateLot(pair, button.dataset.stop);
+      return copyText(lot === null ? "Estimated lot size unavailable" : `${pair} estimated lot: ${lot.toFixed(2)}`);
+    }
+    const value = Number(button.dataset.copyValue);
+    const prefix = kind === "TP" ? "+" : "-";
+    return copyText(`${pair} ${kind}: ${prefix}${Math.abs(value)} pips`);
+  }
+
+  function pairRows(pairs, clientActions = false) {
     return pairs.map(p => {
       const cls = p.direction.includes("BULLISH") ? "bull" : p.direction.includes("BEARISH") ? "bear" : "neut";
-      const tradePlan = p.tp_pips !== null && p.tp_pips !== undefined
-        ? `TP: +${esc(p.tp_pips)}p | SL: -${esc(p.sl_pips)}p (1:${Number(p.rr_ratio).toFixed(1)} R:R)`
+      const hasTpSl = p.tp_pips !== null && p.tp_pips !== undefined &&
+        p.sl_pips !== null && p.sl_pips !== undefined &&
+        Number.isFinite(Number(p.tp_pips)) && Number.isFinite(Number(p.sl_pips));
+      const tradePlan = hasTpSl
+        ? `TP: +${esc(p.tp_pips)}p | SL: -${esc(p.sl_pips)}p${Number.isFinite(Number(p.rr_ratio)) ? ` (1:${Number(p.rr_ratio).toFixed(1)} R:R)` : ""}`
         : p.range;
-      return `<tr><td><strong>${esc(p.pair)}</strong></td><td class="${cls}">${esc(p.direction)}</td><td>${esc(tradePlan)}</td><td style="color:var(--muted)">${esc(p.note)}</td></tr>`;
+      const actions = clientActions && p.tp_pips !== null && p.tp_pips !== undefined &&
+        p.sl_pips !== null && p.sl_pips !== undefined &&
+        Number.isFinite(Number(p.tp_pips)) && Number.isFinite(Number(p.sl_pips))
+        ? `<div class="mt5-actions"><span class="lot-estimate" data-pair="${esc(p.pair)}" data-stop="${esc(p.sl_pips)}">Est. Lot: ${(() => { const lot = estimateLot(p.pair, p.sl_pips); return lot === null ? "—" : lot.toFixed(2); })()}</span>
+          <button class="mini-copy" data-copy-kind="TP" data-copy-value="${esc(p.tp_pips)}" data-pair="${esc(p.pair)}" onclick="copyMt5Value(this)">Copy TP</button>
+          <button class="mini-copy" data-copy-kind="SL" data-copy-value="${esc(p.sl_pips)}" data-pair="${esc(p.pair)}" onclick="copyMt5Value(this)">Copy SL</button>
+          <button class="mini-copy" data-copy-kind="LOT" data-stop="${esc(p.sl_pips)}" data-pair="${esc(p.pair)}" onclick="copyMt5Value(this)">Copy Lot</button></div>`
+        : "";
+      return `<tr><td><strong>${esc(p.pair)}</strong></td><td class="${cls}">${esc(p.direction)}</td><td>${esc(tradePlan)}${actions}</td><td style="color:var(--muted)">${esc(p.note)}</td></tr>`;
     }).join("");
   }
+  initializeClientPreferences();
 
   function setVerdict(prefix, d, labels) {
     const el = document.getElementById(prefix + "Bias");
@@ -5242,7 +5825,23 @@ def index():
 
   function fmtTime(iso) {
     const t = new Date(iso);
-    return isNaN(t.getTime()) ? String(iso || "unknown") : t.toLocaleString();
+    return isNaN(t.getTime()) ? String(iso || "unknown")
+      : new Intl.DateTimeFormat("en-KE", {
+        timeZone: "Africa/Nairobi", year: "numeric", month: "short", day: "numeric",
+        hour: "2-digit", minute: "2-digit", hour12: false
+      }).format(t) + " EAT";
+  }
+
+  function spreadWarningHtml(ev) {
+    return `<p class="spread-warning hidden" data-release="${esc(ev.release_utc)}">⚠️ Spreads widening — wait for T+1m candle close</p>`;
+  }
+
+  function updateSpreadWarnings() {
+    const now = Date.now() + serverOffset;
+    document.querySelectorAll(".spread-warning[data-release]").forEach(el => {
+      const release = Date.parse(el.dataset.release);
+      el.classList.toggle("hidden", !Number.isFinite(release) || Math.abs(release - now) > 5 * 60 * 1000);
+    });
   }
 
   function renderClientPanel(mod, failed) {
@@ -5346,6 +5945,7 @@ def index():
     if (!confirm(`Publish this ${mod} forecast to all clients? It replaces the current official ${mod} signal.`)) return;
     status.innerText = "Calculating and publishing...";
     try {
+      await saveAdminDraftsNow();
       const inputs = payloadFor(mod);
       const calc = await apiPost(MODULE_API[mod], { user_email: currentUser.email, ...inputs });
       if (!calc.ok) { status.innerText = "Could not calculate: " + errText(calc.data); return; }
@@ -5895,8 +6495,32 @@ def index():
       <button class="btn btn-publish" onclick="publishEvent('${key}', true)">📡 Step 2: Release Projection to Clients</button>
       <button class="btn-outline" style="width:100%; margin-top:0.6rem; border-color:var(--gold-bright); color:var(--gold-bright);" onclick="publishDecode('${key}')">📣 Step 3: Send Decoded Result to Clients (decode below first)</button>
       <button class="btn-outline" style="width:100%; margin-top:0.6rem;" onclick="togglePreview()">👁️ Preview Client View</button>
+      <button class="btn-outline wa-copy" style="width:100%; margin-top:0.6rem;" onclick="copyWhatsAppAlert('${key}')">📋 Copy WhatsApp Alert</button>
       <p id="pubst_${key}" style="font-size:0.8rem; margin-top:0.5rem; color:var(--gold);"></p>
     </div>`;
+  }
+
+  async function copyWhatsAppAlert(eventId) {
+    const key = eventId === "GBP_JOBS" ? "GBP_JOBS_V3" : eventId;
+    const mod = MODS[key];
+    if (!mod) { alert("This event does not have a forecast card."); return; }
+    const bias = document.getElementById(mod.prefix + "Bias");
+    const table = document.getElementById(mod.prefix + "Pairs");
+    const lines = [];
+    if (table) Array.from(table.rows).forEach(row => {
+      const cells = Array.from(row.cells).map(cell => cell.innerText.trim());
+      if (cells.length >= 3 && (cells[0].includes("/") || cells[0].includes("XAU")))
+        lines.push(`${cells[0]} — ${cells[1]} | ${cells[2]}`);
+    });
+    const base = location.origin;
+    const message = [
+      `🏛️ A&M Group — ${mod.title}`,
+      `Bias: ${bias ? bias.innerText.trim() : "Run the forecast first"}`,
+      ...(lines.length ? lines : ["XAU/USD & FX TP/SL: Run the forecast for current levels."]),
+      `Open: ${base}/?event=${encodeURIComponent(eventId)}`,
+      base
+    ].join("\n");
+    await copyText(message);
   }
 
   function payloadForKey(key) {
@@ -5912,9 +6536,11 @@ def index():
     const when = new Date(local);
     if (isNaN(when.getTime())) { status.innerText = "That release date & time is not valid."; return; }
     const releaseUtc = when.toISOString().slice(0, 19) + "Z";
-    if (!confirm(released ? `Release the ${m.title} projection to clients now? Release time: ${when.toLocaleString()}.` : `Schedule the ${m.title} countdown for ${when.toLocaleString()}? Clients will see the countdown only, no projection.`)) return;
+    const releaseTimeEAT = fmtTime(when.toISOString());
+    if (!confirm(released ? `Release the ${m.title} projection to clients now? Release time: ${releaseTimeEAT}.` : `Schedule the ${m.title} countdown for ${releaseTimeEAT}? Clients will see the countdown only, no projection.`)) return;
     status.innerText = "Calculating and publishing...";
     try {
+      await saveAdminDraftsNow();
       let inputs = {};
       let result = {};
       if (released) {
@@ -5935,7 +6561,7 @@ def index():
       });
       if (!pub.ok) { status.innerText = "Publish failed: " + errText(pub.data); return; }
       const warn = pub.data.storage && !pub.data.storage.includes("Permanent") ? " WARNING: saved only to temporary storage (" + pub.data.storage + ")." : "";
-      status.innerText = (released ? `✅ Projection released to clients and added to the release ledger.` : `✅ Countdown scheduled for ${when.toLocaleString()}.`) + warn;
+      status.innerText = (released ? `✅ Projection released to clients and added to the release ledger.` : `✅ Countdown scheduled for ${releaseTimeEAT}.`) + warn;
       loadRelLedger();
       loadQueue();
     } catch (e) {
@@ -5967,6 +6593,31 @@ def index():
     return { cls: "done", label: "EXPIRED" };
   }
 
+  let liveWindowEvent = null;
+  function updateLiveWindowBanner(events) {
+    const banner = document.getElementById("liveWindowBanner");
+    const text = document.getElementById("liveWindowText");
+    if (!banner || !text) return;
+    const now = Date.now() + serverOffset;
+    liveWindowEvent = (events || []).filter(ev => ev.active).find(ev => {
+      const release = Date.parse(ev.release_utc);
+      return Number.isFinite(release) && now >= release - 5 * 60 * 1000 && now <= release + 2 * 60 * 60 * 1000;
+    }) || null;
+    banner.classList.toggle("hidden", !liveWindowEvent);
+    if (liveWindowEvent) text.innerText =
+      `${liveWindowEvent.title} — ${fmtTime(liveWindowEvent.release_utc)}. Confirm the print, then open the event tab's decoder.`;
+  }
+
+  function openLiveWindowDecoder() {
+    if (!liveWindowEvent) return;
+    let key = `${liveWindowEvent.currency}_${liveWindowEvent.module}`;
+    if (key === "GBP_JOBS") key = "GBP_JOBS_V3";
+    if (!MODS[key]) return;
+    switchTab(key);
+    const view = document.getElementById("view" + tabIdFor(key));
+    if (view) view.scrollIntoView({ behavior: "smooth", block: "start" });
+  }
+
   async function loadQueue() {
     const body = document.getElementById("queueBody");
     if (!body) return;
@@ -5976,6 +6627,7 @@ def index():
       const data = await res.json();
       serverOffset = Date.parse(data.server_time) - Date.now();
       const now = Date.now() + serverOffset;
+      updateLiveWindowBanner(data.events || []);
       if (!data.events.length) {
         body.innerHTML = `<tr><td colspan="5" style="color:var(--muted);">Nothing queued. Clients will see "no upcoming event" until you publish one.</td></tr>`;
         return;
@@ -6004,7 +6656,9 @@ def index():
   // ---- client view: next upcoming event(s) only ----
   let serverOffset = 0;
   let lastQueueSig = "";
+  let clientQueueLoaded = false;
   let clientTimer = null;
+  let queueTimer = null;
   let tickTimer = null;
   let refetching = false;
   let lastRefetch = 0;
@@ -6032,6 +6686,73 @@ def index():
         loadClientQueue(true).finally(() => { refetching = false; });
       }
     });
+    updateSpreadWarnings();
+  }
+
+  function updateReferralProfile(data) {
+    referralProfile = {
+      referral_code: data.referral_code || "",
+      referral_link: data.referral_link || "",
+      referral_credits: Number(data.referral_credits) || 0
+    };
+    document.getElementById("referralCreditCount").innerText = referralProfile.referral_credits;
+  }
+
+  function copyInviteLink() {
+    if (!referralProfile.referral_link) {
+      alert("Your invite link is still loading. Please try again in a moment.");
+      return;
+    }
+    copyText(referralProfile.referral_link);
+  }
+
+  function updateSignalAlertButton() {
+    const button = document.getElementById("signalAlertBtn");
+    if (!button) return;
+    const enabled = localStorage.getItem("am_signal_alerts") === "1";
+    button.innerText = enabled ? "🔔 Alert Me on Signal: On" : "🔔 Alert Me on Signal: Off";
+    button.classList.toggle("active", enabled);
+  }
+
+  function playSignalChime() {
+    try {
+      const AudioContextClass = window.AudioContext || window.webkitAudioContext;
+      if (!AudioContextClass) return;
+      if (!signalAudioContext) signalAudioContext = new AudioContextClass();
+      const context = signalAudioContext;
+      const play = () => {
+        const oscillator = context.createOscillator();
+        const gain = context.createGain();
+        oscillator.type = "sine";
+        oscillator.frequency.setValueAtTime(880, context.currentTime);
+        oscillator.frequency.setValueAtTime(1174.66, context.currentTime + 0.12);
+        gain.gain.setValueAtTime(0.0001, context.currentTime);
+        gain.gain.exponentialRampToValueAtTime(0.12, context.currentTime + 0.02);
+        gain.gain.exponentialRampToValueAtTime(0.0001, context.currentTime + 0.35);
+        oscillator.connect(gain); gain.connect(context.destination);
+        oscillator.start(); oscillator.stop(context.currentTime + 0.36);
+      };
+      if (context.state === "suspended") context.resume().then(play).catch(() => {});
+      else play();
+    } catch (err) {
+      console.warn("Signal chime could not play.", err);
+    }
+  }
+
+  function toggleSignalAlerts() {
+    const enabled = localStorage.getItem("am_signal_alerts") !== "1";
+    localStorage.setItem("am_signal_alerts", enabled ? "1" : "0");
+    updateSignalAlertButton();
+    if (enabled) playSignalChime();
+  }
+
+  function focusRequestedEvent() {
+    if (!requestedEventId || focusedEventId === requestedEventId) return;
+    const card = document.getElementById("event_" + requestedEventId);
+    if (!card) return;
+    card.classList.add("event-focus");
+    card.scrollIntoView({ behavior: "smooth", block: "center" });
+    focusedEventId = requestedEventId;
   }
 
   function metricFor(key, d) {
@@ -6058,10 +6779,11 @@ def index():
   }
 
   function teaserCardHtml(ev) {
-    return `<div class="card" style="border-color:var(--gold); text-align:center;">
+    return `<div class="card event-card" id="event_${esc(ev.event_id)}" style="border-color:var(--gold); text-align:center;">
       <div class="dept-tag" style="margin-bottom:0.4rem;">Next Event</div>
       <h2 style="justify-content:center; font-size:1.25rem;">${esc(FLAG[ev.currency] || "")} ${esc(ev.title)} — Prediction</h2>
       <div class="countdown" data-release="${esc(ev.release_utc)}">⏳ Releases in: --d --h --m --s</div>
+      ${spreadWarningHtml(ev)}
       <p style="font-size:0.88rem; color:var(--muted);">The A&amp;M Group Research Desk will publish its projection here before the release. This page updates automatically.</p>
       ${decodedHtml(ev)}
     </div>`;
@@ -6081,19 +6803,21 @@ def index():
     const decoder = decodedHtml(ev);
     const isV3 = key === "EUR_CPI" && d.proxy_rounded !== undefined;
     const bodyHtml = isV3 ? eurCpiLines(d) : `<p style="font-size:0.88rem; color:#d1d5db;">${esc(d.summary || "")}</p>`;
-    return `<div class="card" style="border-color:var(--gold);">
+    return `<div class="card event-card" id="event_${esc(ev.event_id)}" style="border-color:var(--gold);">
       <div class="desk-badge" style="margin-bottom:0.9rem;">🏛️ A&amp;M Group Research Desk — Official Signal (Updated: ${esc(fmtTime(ev.updated_at))})</div>
+      ${spreadWarningHtml(ev)}
       <h2><span>${esc(FLAG[ev.currency] || "")} ${esc(ev.title)} — Asset &amp; FX Spike Matrix</span> <span style="font-size:0.75rem; color:var(--gold);">${esc(tier)}</span></h2>
       <div class="verdict-box">
         <div style="display:flex; justify-content:space-between; align-items:center; flex-wrap:wrap; gap:0.4rem; margin-bottom:0.4rem;">
-          <span class="big-score ${up ? "bull" : down ? "bear" : "neut"}">${esc(isV3 ? d.signal : (up ? L.up : down ? L.down : L.flat))}</span>
+          <span class="signal-pill ${up ? "bull" : down ? "bear" : "neut"}">${esc(isV3 ? d.signal : (up ? L.up : down ? L.down : L.flat))}</span>
           <span style="font-weight:700;">${esc(metricFor(key, d))}</span>
         </div>
+        <div class="conviction-track"><div class="conviction-fill" style="width:${Math.max(0, Math.min(100, Number(d.confidence) || Math.round(Math.abs(Number(d.score) || 0) * 25)))}%"></div></div>
         ${bodyHtml}
       </div>
       <div style="overflow-x:auto;"><table>
         <thead><tr><th>Pair / Asset</th><th>Direction</th><th>Est. 15m Range</th><th>Execution Note</th></tr></thead>
-        <tbody>${Array.isArray(d.pairs) ? pairRows(d.pairs) : ""}</tbody>
+        <tbody>${Array.isArray(d.pairs) ? pairRows(d.pairs, true) : ""}</tbody>
       </table></div>
       <p style="font-size:0.78rem; color:var(--muted); margin-top:0.55rem;"><em>MT5 Broker Audit (40 Mos): +139.5p won / -27.2p lost per month (+112.3 net pips/mo on #1 pair). Enter at T+1m candle close.</em></p>
       ${decoder}
@@ -6107,16 +6831,20 @@ def index():
       if (!res.ok) throw new Error("bad response");
       const data = await res.json();
       if (data.payments) payInfo = data.payments;
+      updateReferralProfile(data);
       serverOffset = Date.parse(data.server_time) - Date.now();
       const sig = (data.events || []).map(e => e.event_id + "|" + e.updated_at + "|" + e.release_utc + "|" + e.released + "|" + (e.locked ? "L" : "U") + "|" + (e.decoded ? e.decoded.updated_at : "")).join(",");
       if (!force && sig === lastQueueSig) { tickCountdowns(); return; }
+      if (clientQueueLoaded && sig !== lastQueueSig && localStorage.getItem("am_signal_alerts") === "1") playSignalChime();
       lastQueueSig = sig;
+      clientQueueLoaded = true;
       if (!data.events.length) {
         box.innerHTML = `<div class="card"><h2>No upcoming event scheduled</h2><p style="color:var(--muted); font-size:0.9rem;">The research desk has not scheduled the next release yet. This page checks again every minute.</p></div>`;
       } else {
         box.innerHTML = data.events.map(eventCardHtml).join("");
       }
       tickCountdowns();
+      focusRequestedEvent();
     } catch (e) {
       lastQueueSig = "";
       box.innerHTML = `<div class="card"><h2>Could not load the next event</h2><p style="color:var(--muted); font-size:0.9rem; margin-bottom:0.75rem;">Check your connection and try again.</p><button class="btn-outline" onclick="loadClientQueue(true)">🔄 Retry</button></div>`;
@@ -6128,7 +6856,7 @@ def index():
     document.body.classList.toggle("client-mode", mode === "client");
     const btn = document.getElementById("previewBtn");
     if (btn) btn.innerText = mode === "client" ? "🛠️ Back to Desk Mode" : "👁️ Preview Client View";
-    clearInterval(clientTimer); clearInterval(tickTimer);
+    clearInterval(clientTimer); clearInterval(queueTimer); clearInterval(tickTimer);
     if (mode === "client") {
       lastQueueSig = "";
       loadClientQueue(true);
@@ -6136,6 +6864,7 @@ def index():
       clientTimer = setInterval(() => loadClientQueue(false), 60000);
     } else if (currentUser && currentUser.is_admin) {
       loadQueue();
+      queueTimer = setInterval(loadQueue, 60000);
     }
   }
 
@@ -6669,17 +7398,34 @@ def index():
 
   function lockedCardHtml(ev) {
     const price = Number(payInfo.price_kes).toLocaleString();
-    return `<div class="card" style="border-color:var(--gold); text-align:center;">
+    const savedPhone = localStorage.getItem("am_mpesa_phone") || payInfo.whatsapp || "";
+    return `<div class="card event-card" id="event_${esc(ev.event_id)}" style="border-color:var(--gold); text-align:center;">
       <div class="dept-tag" style="margin-bottom:0.4rem;">Next Event</div>
       <h2 style="justify-content:center; font-size:1.25rem;">${esc(FLAG[ev.currency] || "")} ${esc(ev.title)}</h2>
+      ${spreadWarningHtml(ev)}
       <p style="font-size:1.6rem; margin:0.6rem 0;">🔒</p>
       <p style="font-size:0.9rem; color:#d1d5db; margin-bottom:0.9rem;">The A&amp;M Research Desk projection and post-release decode for this event are unlocked per event. Your first event is free; after that each event is <strong>KSh ${esc(price)}</strong>, paid by M-Pesa.</p>
       <label for="payphone_${esc(ev.event_id)}">M-Pesa phone number</label>
-      <input type="tel" id="payphone_${esc(ev.event_id)}" value="${esc(payInfo.whatsapp || "")}" autocomplete="tel" placeholder="0712345678" />
+      <input type="tel" id="payphone_${esc(ev.event_id)}" value="${esc(savedPhone)}" autocomplete="tel" placeholder="0712345678" />
       <button class="btn btn-publish" id="paybtn_${esc(ev.event_id)}" onclick="payForEvent('${esc(ev.event_id)}')">Pay KSh ${esc(price)} with M-Pesa</button>
       <button class="btn-outline" style="width:100%; margin-top:0.6rem;" onclick="payCheck('${esc(ev.event_id)}')">I've already paid — check again</button>
+      <div class="payment-steps" id="paysteps_${esc(ev.event_id)}">
+        <span class="payment-step" data-step="1">1. STK Sent</span>
+        <span class="payment-step" data-step="2">2. Enter M-Pesa PIN</span>
+        <span class="payment-step" data-step="3">3. Unlocked</span>
+      </div>
       <p id="paymsg_${esc(ev.event_id)}" style="font-size:0.82rem; margin-top:0.6rem; color:var(--gold);"></p>
     </div>`;
+  }
+
+  function setPayProgress(id, step) {
+    const container = document.getElementById("paysteps_" + id);
+    if (!container) return;
+    container.querySelectorAll(".payment-step").forEach(el => {
+      const current = Number(el.dataset.step);
+      el.classList.toggle("complete", current < step || (step === 3 && current === 3));
+      el.classList.toggle("active", current === step && step < 3);
+    });
   }
 
   async function payForEvent(id) {
@@ -6690,20 +7436,30 @@ def index():
     button.disabled = true;
     try {
       msg.innerText = "Starting your payment...";
+      setPayProgress(id, 0);
       const { ok, data } = await apiPost("/api/pay/start", { event_id: id, phone });
-      if (!ok) { msg.innerText = errText(data); button.disabled = false; return; }
-      if (data.already) { loadClientQueue(true); return; }
+      if (!ok) { msg.innerText = errText(data); setPayProgress(id, 0); button.disabled = false; return; }
+      if (data.already) {
+        localStorage.setItem("am_mpesa_phone", phone);
+        setPayProgress(id, 3);
+        loadClientQueue(true);
+        return;
+      }
       if (data.pending) {
+        localStorage.setItem("am_mpesa_phone", phone);
+        setPayProgress(id, 2);
         msg.innerText = "Check your phone and enter your M-Pesa PIN.";
         for (let i = 0; i < 24; i++) {
           await new Promise(resolve => setTimeout(resolve, 5000));
           const checked = await apiPost("/api/pay/check", { event_id: id });
           if (checked.ok && checked.data.unlocked) {
+            setPayProgress(id, 3);
             msg.innerText = "Payment confirmed. This event is unlocked.";
             loadClientQueue(true);
             return;
           }
           if (checked.ok && checked.data.checked === 0) {
+            setPayProgress(id, 0);
             msg.innerText = "M-Pesa did not confirm this payment. If you were charged, contact support with your M-Pesa receipt.";
             button.disabled = false;
             return;
@@ -6714,6 +7470,7 @@ def index():
         msg.innerText = "Could not start the M-Pesa prompt. Please try again.";
       }
     } catch (e) {
+      setPayProgress(id, 0);
       msg.innerText = "Could not reach the payment service. Please try again.";
     }
     button.disabled = false;
@@ -6725,7 +7482,7 @@ def index():
     try {
       const { ok, data } = await apiPost("/api/pay/check", { event_id: id });
       if (!ok) { msg.innerText = errText(data); return; }
-      if (data.unlocked) { loadClientQueue(true); return; }
+      if (data.unlocked) { setPayProgress(id, 3); loadClientQueue(true); return; }
       msg.innerText = data.checked ? "Your payment has not been confirmed yet. Please wait a moment and try again." : "We could not find a pending payment for this event. If you paid, contact support with your M-Pesa receipt.";
     } catch (e) {
       msg.innerText = "Could not reach the payment service. Please try again.";
@@ -7142,6 +7899,17 @@ def index():
       if (k === "GBP_JOBS_V3") return;   // model terminal, not a publishable event type
       const host = document.getElementById(MODS[k].prefix + "DeskCard");
       if (host) host.insertAdjacentHTML("afterend", schedulePanelHtml(k));
+    });
+    const deskAlertKeys = TAB_ORDER.filter(k => k !== "GBP_JOBS").map(k => k);
+    const alertCardIds = new Set();
+    deskAlertKeys.forEach(k => {
+      const eventKey = k === "GBP_JOBS_V3" ? "GBP_JOBS" : k;
+      const mod = MODS[k];
+      const host = mod && document.getElementById(mod.prefix + "DeskCard");
+      if (!host || alertCardIds.has(host.id)) return;
+      alertCardIds.add(host.id);
+      host.insertAdjacentHTML("beforeend",
+        `<button class="btn-outline wa-copy" style="margin-top:0.7rem;" onclick="copyWhatsAppAlert('${eventKey}')">📋 Copy WhatsApp Alert</button>`);
     });
     document.getElementById("queueCard").insertAdjacentHTML("beforebegin", sheetHtml());
     document.getElementById("queueCard").insertAdjacentHTML("beforebegin", payAdminHtml());
