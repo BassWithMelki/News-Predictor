@@ -55,7 +55,7 @@ FRED_API_KEY = os.getenv("FRED_API_KEY", "").strip()
 TWELVE_DATA_API_KEY = os.getenv("TWELVE_DATA_API_KEY", "").strip()
 FINNHUB_API_KEY = os.getenv("FINNHUB_API_KEY", "").strip()
 RAW_DB_URL = os.getenv("DATABASE_URL", "").strip()
-REQUIRE_POSTGRES = os.getenv("REQUIRE_POSTGRES", "0").strip() == "1"
+REQUIRE_POSTGRES = os.getenv("REQUIRE_POSTGRES", "1" if os.getenv("RENDER") else "0").strip() == "1"
 DB_POOL_MAX = max(_env_int("DB_POOL_MAX", 5), 1)
 SESSION_DAYS = 7
 COOKIE_NAME = "am_session"
@@ -252,7 +252,11 @@ def get_db_conn():
             log.warning("Postgres fallback triggered: %s", e)
     USE_POSTGRES = False
     if REQUIRE_POSTGRES:
-        raise HTTPException(status_code=503, detail="Database temporarily unavailable. Please try again shortly.")
+        log.error("PostgreSQL is required but unavailable: %s", DB_STATUS_MSG)
+        raise HTTPException(
+            status_code=503,
+            detail="Persistent database unavailable. Check the Render DATABASE_URL and PostgreSQL driver.",
+        )
     conn = sqlite3.connect("am_group_local.db")
     conn.row_factory = sqlite3.Row
     return conn
@@ -597,8 +601,19 @@ def register_user(req: RegisterReq, request: Request, response: Response):
     finally:
         cur.close()
         conn.close()
-    _record_signup(email, whatsapp, client_ip(request))
-    _record_referral_signup(email, whatsapp, client_ip(request), req.referral_code)
+    signup_ip = "unknown"
+    try:
+        signup_ip = client_ip(request)
+    except Exception:
+        log.exception("Could not read the client address after account creation.")
+    try:
+        _record_signup(email, whatsapp, signup_ip)
+    except Exception:
+        log.exception("Optional sign-up metadata recording failed.")
+    try:
+        _record_referral_signup(email, whatsapp, signup_ip, req.referral_code)
+    except Exception:
+        log.exception("Optional referral attribution failed.")
     set_session_cookie(response, email)
     return {"status": "ok", "full_name": full_name, "email": email, "is_admin": email == ADMIN_EMAIL}
 
@@ -4260,14 +4275,20 @@ def _fulfil_payment(reference: str, callback_amount=None, callback_receipt=None)
                 })
                 _grant_access(conn, cur, ph, rec["email"], rec["event_key"], {"type": "PAID", "at": now, "reference": reference})
                 _setting_set(conn, cur, PAY_PAYMENTS_KEY, payments, PAY_STORE_CHARS)
-                cur.execute("SAVEPOINT referral_credit_award")
-                try:
-                    _award_referral_credit(conn, cur, ph, rec["email"], now)
-                except Exception:
-                    cur.execute("ROLLBACK TO SAVEPOINT referral_credit_award")
-                    log.exception("Referral credit could not be awarded after the paid unlock.")
-                finally:
-                    cur.execute("RELEASE SAVEPOINT referral_credit_award")
+                if is_pg(conn):
+                    cur.execute("SAVEPOINT referral_credit_award")
+                    try:
+                        _award_referral_credit(conn, cur, ph, rec["email"], now)
+                    except Exception:
+                        cur.execute("ROLLBACK TO SAVEPOINT referral_credit_award")
+                        log.exception("Referral credit could not be awarded after the paid unlock.")
+                    finally:
+                        cur.execute("RELEASE SAVEPOINT referral_credit_award")
+                else:
+                    try:
+                        _award_referral_credit(conn, cur, ph, rec["email"], now)
+                    except Exception:
+                        log.exception("Referral credit could not be awarded after the paid unlock.")
                 conn.commit()
         except Exception:
             conn.rollback(); log.exception("Unlocking after payment failed")
@@ -4532,7 +4553,7 @@ def payments_csv(admin: str = Depends(require_admin)):
 
 @app.get("/", response_class=HTMLResponse)
 def index():
-    return """<!DOCTYPE html>
+    return r"""<!DOCTYPE html>
 <html lang="en">
 <head>
 <meta charset="UTF-8" />
@@ -5123,12 +5144,31 @@ def index():
 
 <script>
   let isRegister = false;
-  let currentUser = JSON.parse(localStorage.getItem("am_user") || "null");
+  function safeStorageGet(key) {
+    try { return localStorage.getItem(key); }
+    catch (err) { console.warn("Browser storage is unavailable.", err); return null; }
+  }
+  function safeStorageSet(key, value) {
+    try { localStorage.setItem(key, value); return true; }
+    catch (err) { console.warn("Browser storage is unavailable.", err); return false; }
+  }
+  function safeStorageRemove(key) {
+    try { localStorage.removeItem(key); return true; }
+    catch (err) { console.warn("Browser storage is unavailable.", err); return false; }
+  }
+  let currentUser = null;
+  try {
+    const storedUser = safeStorageGet("am_user");
+    const parsedUser = storedUser ? JSON.parse(storedUser) : null;
+    if (parsedUser && typeof parsedUser === "object" && !Array.isArray(parsedUser)) currentUser = parsedUser;
+  } catch (err) {
+    console.warn("The saved sign-in session could not be read.", err);
+  }
   const initialUrlParams = new URLSearchParams(location.search);
   const requestedEventId = initialUrlParams.get("event") || "";
   let focusedEventId = "";
   const initialReferralCode = (initialUrlParams.get("ref") || "").trim().toLowerCase();
-  if (/^am[0-9a-f]{6}$/.test(initialReferralCode)) localStorage.setItem("am_ref", initialReferralCode);
+  if (/^am[0-9a-f]{6}$/.test(initialReferralCode)) safeStorageSet("am_ref", initialReferralCode);
 
   function renderLogo(src) {
     if (!src) return;
@@ -5137,13 +5177,13 @@ def index():
   }
 
   function applySavedLogo() {
-    const cached = localStorage.getItem("am_logo");
+    const cached = safeStorageGet("am_logo");
     if (cached) renderLogo(cached);
     fetch("/api/logo")
       .then(r => r.ok ? r.json() : null)
       .then(data => {
         if (data && data.logo) {
-          localStorage.setItem("am_logo", data.logo);
+          safeStorageSet("am_logo", data.logo);
           renderLogo(data.logo);
         }
       })
@@ -5171,7 +5211,7 @@ def index():
         alert("The logo could not be saved to the database.");
         return;
       }
-      localStorage.setItem("am_logo", reader.result);
+      safeStorageSet("am_logo", reader.result);
       renderLogo(reader.result);
     };
     reader.readAsDataURL(file);
@@ -5238,26 +5278,40 @@ def index():
   }
 
   async function submitAuth() {
+    const errorEl = document.getElementById("authErr");
+    errorEl.innerText = "";
     const email = document.getElementById("authEmail").value.trim();
     const password = document.getElementById("authPass").value.trim();
-    if (!email || !password) { document.getElementById("authErr").innerText = "Please enter email and password."; return; }
+    if (!email || !password) { errorEl.innerText = "Please enter email and password."; return; }
 
     const url = isRegister ? "/api/register" : "/api/login";
     const body = isRegister
       ? { full_name: document.getElementById("regName").value.trim(), whatsapp: document.getElementById("regPhone").value.trim(), email, password }
       : { email, password };
     if (isRegister) {
-      const referralCode = localStorage.getItem("am_ref");
+      const referralCode = safeStorageGet("am_ref");
       if (referralCode && /^am[0-9a-f]{6}$/.test(referralCode)) body.referral_code = referralCode;
     }
 
-    const res = await fetch(url, { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify(body) });
-    const data = await res.json();
-    if (!res.ok) { document.getElementById("authErr").innerText = data.detail || "Authentication failed."; return; }
-
-    currentUser = data;
-    localStorage.setItem("am_user", JSON.stringify(data));
-    await enterTerminal();
+    try {
+      const res = await fetch(url, { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify(body) });
+      const data = await res.json().catch(() => ({}));
+      if (!res.ok) { errorEl.innerText = data.detail || "Authentication failed."; return; }
+      if (!data || typeof data.email !== "string") {
+        throw new Error("The server returned an invalid sign-in response.");
+      }
+      currentUser = data;
+      safeStorageSet("am_user", JSON.stringify(data));
+      try {
+        await enterTerminal();
+      } catch (err) {
+        console.error("Sign-in succeeded, but terminal initialization failed.", err);
+        errorEl.innerText = "Signed in, but the terminal could not finish loading. Refresh to retry.";
+      }
+    } catch (err) {
+      console.error("Sign-in request failed.", err);
+      errorEl.innerText = "Could not reach the sign-in service. Please try again.";
+    }
   }
 
   const ADMIN_DRAFTS_STORAGE_KEY = "am_admin_drafts";
@@ -5288,7 +5342,7 @@ def index():
     clearTimeout(draftSyncTimer);
     if (!currentUser || !currentUser.is_admin) return;
     const drafts = collectAdminDrafts();
-    localStorage.setItem(ADMIN_DRAFTS_STORAGE_KEY, JSON.stringify(drafts));
+    safeStorageSet(ADMIN_DRAFTS_STORAGE_KEY, JSON.stringify(drafts));
     try {
       const res = await fetch("/api/admin/drafts", {
         method: "POST",
@@ -5312,7 +5366,7 @@ def index():
   async function restoreAdminDrafts() {
     let localDrafts = {};
     try {
-      const stored = JSON.parse(localStorage.getItem(ADMIN_DRAFTS_STORAGE_KEY) || "{}");
+      const stored = JSON.parse(safeStorageGet(ADMIN_DRAFTS_STORAGE_KEY) || "{}");
       if (stored && typeof stored === "object" && !Array.isArray(stored)) localDrafts = stored;
     } catch (err) {
       console.warn("Could not read the local admin draft backup.", err);
@@ -5341,7 +5395,7 @@ def index():
         el.value = saved;
       }
     });
-    localStorage.setItem(ADMIN_DRAFTS_STORAGE_KEY, JSON.stringify(drafts));
+    safeStorageSet(ADMIN_DRAFTS_STORAGE_KEY, JSON.stringify(drafts));
     if (Object.keys(drafts).length) {
       setDraftStatus(databaseAvailable ? "Restored saved inputs" : "Restored local backup");
       if (databaseAvailable) {
@@ -5357,7 +5411,7 @@ def index():
     if (!control || !control.matches("input, select, textarea") || !control.id ||
         control.closest("#clientQueue") ||
         ["button", "submit", "reset", "file", "password"].includes((control.type || "").toLowerCase())) return;
-    localStorage.setItem(ADMIN_DRAFTS_STORAGE_KEY, JSON.stringify(collectAdminDrafts()));
+    safeStorageSet(ADMIN_DRAFTS_STORAGE_KEY, JSON.stringify(collectAdminDrafts()));
     clearTimeout(draftSyncTimer);
     draftSyncTimer = setTimeout(() => {
       saveAdminDraftsNow().catch(err => console.warn("Could not sync admin drafts.", err));
@@ -5377,7 +5431,12 @@ def index():
       document.getElementById("previewBtn").classList.remove("hidden");
       setupV2Desk();
       setMode("desk");
-      await restoreAdminDrafts();
+      try {
+        await restoreAdminDrafts();
+      } catch (err) {
+        console.warn("Admin draft restoration failed; continuing sign-in.", err);
+        setDraftStatus("Saved inputs could not be restored.");
+      }
       calcNFP();
       calcCPI();
     } else {
@@ -5387,7 +5446,7 @@ def index():
 
   async function logout() {
     try { await fetch("/api/logout", { method: "POST" }); } catch (e) {}
-    localStorage.removeItem("am_user");
+    safeStorageRemove("am_user");
     location.reload();
   }
 
@@ -5626,7 +5685,7 @@ def index():
 
   function initializeClientPreferences() {
     try {
-      const saved = JSON.parse(localStorage.getItem("am_risk_settings") || "{}");
+      const saved = JSON.parse(safeStorageGet("am_risk_settings") || "{}");
       if (Number.isFinite(Number(saved.balance)) && Number(saved.balance) > 0) clientRisk.balance = Number(saved.balance);
       if (Number.isFinite(Number(saved.risk)) && Number(saved.risk) > 0 && Number(saved.risk) <= 10)
         clientRisk.risk = Number(saved.risk);
@@ -5640,7 +5699,7 @@ def index():
       const risk = Number(document.getElementById("clientRisk").value);
       if (Number.isFinite(balance) && balance > 0 && Number.isFinite(risk) && risk > 0 && risk <= 10) {
         clientRisk = { balance, risk };
-        localStorage.setItem("am_risk_settings", JSON.stringify(clientRisk));
+        safeStorageSet("am_risk_settings", JSON.stringify(clientRisk));
         refreshClientLots();
       }
     }));
@@ -6709,7 +6768,7 @@ def index():
   function updateSignalAlertButton() {
     const button = document.getElementById("signalAlertBtn");
     if (!button) return;
-    const enabled = localStorage.getItem("am_signal_alerts") === "1";
+    const enabled = safeStorageGet("am_signal_alerts") === "1";
     button.innerText = enabled ? "🔔 Alert Me on Signal: On" : "🔔 Alert Me on Signal: Off";
     button.classList.toggle("active", enabled);
   }
@@ -6740,8 +6799,8 @@ def index():
   }
 
   function toggleSignalAlerts() {
-    const enabled = localStorage.getItem("am_signal_alerts") !== "1";
-    localStorage.setItem("am_signal_alerts", enabled ? "1" : "0");
+    const enabled = safeStorageGet("am_signal_alerts") !== "1";
+    safeStorageSet("am_signal_alerts", enabled ? "1" : "0");
     updateSignalAlertButton();
     if (enabled) playSignalChime();
   }
@@ -6835,7 +6894,7 @@ def index():
       serverOffset = Date.parse(data.server_time) - Date.now();
       const sig = (data.events || []).map(e => e.event_id + "|" + e.updated_at + "|" + e.release_utc + "|" + e.released + "|" + (e.locked ? "L" : "U") + "|" + (e.decoded ? e.decoded.updated_at : "")).join(",");
       if (!force && sig === lastQueueSig) { tickCountdowns(); return; }
-      if (clientQueueLoaded && sig !== lastQueueSig && localStorage.getItem("am_signal_alerts") === "1") playSignalChime();
+      if (clientQueueLoaded && sig !== lastQueueSig && safeStorageGet("am_signal_alerts") === "1") playSignalChime();
       lastQueueSig = sig;
       clientQueueLoaded = true;
       if (!data.events.length) {
@@ -7398,7 +7457,7 @@ def index():
 
   function lockedCardHtml(ev) {
     const price = Number(payInfo.price_kes).toLocaleString();
-    const savedPhone = localStorage.getItem("am_mpesa_phone") || payInfo.whatsapp || "";
+    const savedPhone = safeStorageGet("am_mpesa_phone") || payInfo.whatsapp || "";
     return `<div class="card event-card" id="event_${esc(ev.event_id)}" style="border-color:var(--gold); text-align:center;">
       <div class="dept-tag" style="margin-bottom:0.4rem;">Next Event</div>
       <h2 style="justify-content:center; font-size:1.25rem;">${esc(FLAG[ev.currency] || "")} ${esc(ev.title)}</h2>
@@ -7440,13 +7499,13 @@ def index():
       const { ok, data } = await apiPost("/api/pay/start", { event_id: id, phone });
       if (!ok) { msg.innerText = errText(data); setPayProgress(id, 0); button.disabled = false; return; }
       if (data.already) {
-        localStorage.setItem("am_mpesa_phone", phone);
+        safeStorageSet("am_mpesa_phone", phone);
         setPayProgress(id, 3);
         loadClientQueue(true);
         return;
       }
       if (data.pending) {
-        localStorage.setItem("am_mpesa_phone", phone);
+        safeStorageSet("am_mpesa_phone", phone);
         setPayProgress(id, 2);
         msg.innerText = "Check your phone and enter your M-Pesa PIN.";
         for (let i = 0; i < 24; i++) {
@@ -7923,9 +7982,12 @@ def index():
       .then(r => r.ok ? r.json() : null)
       .then(me => {
         if (me) { currentUser.is_admin = me.is_admin; enterTerminal(); }
-        else { localStorage.removeItem("am_user"); currentUser = null; }
+        else { safeStorageRemove("am_user"); currentUser = null; }
       })
-      .catch(() => { enterTerminal(); });
+      .catch(err => {
+        console.warn("Could not validate the saved session.", err);
+        enterTerminal().catch(initErr => console.error("Terminal initialization failed.", initErr));
+      });
   }
 </script>
 </body>
