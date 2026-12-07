@@ -17,7 +17,6 @@ from concurrent.futures import ThreadPoolExecutor
 from typing import Optional
 from collections import defaultdict, deque
 from datetime import datetime, timedelta, timezone
-from zoneinfo import ZoneInfo
 import requests
 from fastapi import FastAPI, HTTPException, Depends, Request, Response
 from fastapi.responses import HTMLResponse
@@ -3689,30 +3688,18 @@ def release_ledger_csv(admin: str = Depends(require_admin)):
                     headers={"Content-Disposition": 'attachment; filename="release_ledger.csv"', "Cache-Control": "no-store"})
 
 # ---------------------------------------------------------------------------
-# Payments (M-Pesa Daraja) + per-event access + sign-up abuse checks
+# Payments (PayHero M-Pesa Till) + per-event access + sign-up abuse checks
 # Nothing here changes behaviour until the admin turns payments ON in the Payments card.
 # Everything is stored in site_settings (no schema change). Provider credentials come from environment settings.
 # ---------------------------------------------------------------------------
-DARAJA_ENV = os.getenv("DARAJA_ENV", "").strip().lower()
-DARAJA_CONSUMER_KEY = os.getenv("DARAJA_CONSUMER_KEY", "").strip()
-DARAJA_CONSUMER_SECRET = os.getenv("DARAJA_CONSUMER_SECRET", "").strip()
-DARAJA_SHORTCODE = os.getenv("DARAJA_SHORTCODE", "").strip()
-DARAJA_PASSKEY = os.getenv("DARAJA_PASSKEY", "").strip()
-DARAJA_TRANSACTION_TYPE = os.getenv("DARAJA_TRANSACTION_TYPE", "CustomerPayBillOnline").strip()
-DARAJA_CALLBACK_SECRET = os.getenv("DARAJA_CALLBACK_SECRET", "").strip()
+PAYHERO_AUTH_TOKEN = os.getenv("PAYHERO_AUTH_TOKEN", "").strip()
+PAYHERO_CHANNEL_ID = os.getenv("PAYHERO_CHANNEL_ID", "").strip()
+PAYHERO_CALLBACK_SECRET = os.getenv("PAYHERO_CALLBACK_SECRET", "").strip()
 PUBLIC_BASE_URL = os.getenv("PUBLIC_BASE_URL", "").strip().rstrip("/")
 TELEGRAM_BOT_TOKEN = os.getenv("TELEGRAM_BOT_TOKEN", "").strip()
 TELEGRAM_CHAT_ID = os.getenv("TELEGRAM_CHAT_ID", "").strip()
 _TELEGRAM_EXECUTOR = ThreadPoolExecutor(max_workers=2)
-DARAJA_BASE_URL = {
-    "sandbox": "https://sandbox.safaricom.co.ke",
-    "production": "https://api.safaricom.co.ke",
-}.get(DARAJA_ENV, "")
-DARAJA_TRANSACTION_TYPES = {"CustomerPayBillOnline", "CustomerBuyGoodsOnline"}
-DARAJA_TOKEN_TTL = 50 * 60
-_DARAJA_TOKEN = None
-_DARAJA_TOKEN_EXPIRES = 0.0
-_DARAJA_TOKEN_LOCK = threading.Lock()
+PAYHERO_BASE_URL = "https://backend.payhero.co.ke/api/v2"
 PAY_CFG_KEY = "pay_config"
 PAY_PAYMENTS_KEY = "pay_payments"
 PAY_FREE_KEY = "pay_free_ids"
@@ -4051,67 +4038,23 @@ def _base_url(request: Request) -> str:
     proto = request.headers.get("x-forwarded-proto") or ("https" if COOKIE_SECURE else "http")
     return f"{proto.split(',')[0].strip()}://{request.headers.get('host', 'localhost')}"
 
-def _daraja_configured() -> bool:
+def _payhero_configured() -> bool:
     return bool(
-        DARAJA_BASE_URL and DARAJA_CONSUMER_KEY and DARAJA_CONSUMER_SECRET and DARAJA_SHORTCODE
-        and DARAJA_PASSKEY and DARAJA_CALLBACK_SECRET and PUBLIC_BASE_URL.startswith("https://")
-        and DARAJA_TRANSACTION_TYPE in DARAJA_TRANSACTION_TYPES
+        PAYHERO_AUTH_TOKEN and PAYHERO_CHANNEL_ID.isdigit() and PAYHERO_CALLBACK_SECRET
+        and PUBLIC_BASE_URL.startswith("https://")
     )
 
-def _daraja_callback_url(mask_secret: bool = False) -> str:
-    secret = DARAJA_CALLBACK_SECRET
+def _payhero_auth_header() -> str:
+    token = PAYHERO_AUTH_TOKEN
+    if token.lower().startswith("basic "):
+        token = token.split(None, 1)[1]
+    return f"Basic {token}"
+
+def _payhero_callback_url(mask_secret: bool = False) -> str:
+    secret = PAYHERO_CALLBACK_SECRET
     if mask_secret and secret:
-        secret = ("*" * max(8, len(secret) - 4)) + secret[-4:]
-    return f"{PUBLIC_BASE_URL}/api/mpesa/callback/{secret}" if PUBLIC_BASE_URL else ""
-
-def _daraja_access_token():
-    global _DARAJA_TOKEN, _DARAJA_TOKEN_EXPIRES
-    if not (DARAJA_BASE_URL and DARAJA_CONSUMER_KEY and DARAJA_CONSUMER_SECRET):
-        return None
-    with _DARAJA_TOKEN_LOCK:
-        if _DARAJA_TOKEN and time.time() < _DARAJA_TOKEN_EXPIRES:
-            return _DARAJA_TOKEN
-        try:
-            response = requests.get(
-                f"{DARAJA_BASE_URL}/oauth/v1/generate?grant_type=client_credentials",
-                auth=(DARAJA_CONSUMER_KEY, DARAJA_CONSUMER_SECRET), timeout=15,
-            )
-            data = response.json()
-            token = data.get("access_token") if response.status_code < 400 else None
-        except Exception:
-            token = None
-        if not isinstance(token, str) or not token:
-            _DARAJA_TOKEN, _DARAJA_TOKEN_EXPIRES = None, 0.0
-            return None
-        _DARAJA_TOKEN = token
-        _DARAJA_TOKEN_EXPIRES = time.time() + DARAJA_TOKEN_TTL
-        return _DARAJA_TOKEN
-
-def _daraja_request(path: str, body: dict):
-    global _DARAJA_TOKEN, _DARAJA_TOKEN_EXPIRES
-    for attempt in range(2):
-        token = _daraja_access_token()
-        if not token:
-            return None
-        try:
-            response = requests.post(
-                f"{DARAJA_BASE_URL}{path}", json=body, timeout=15,
-                headers={"Authorization": f"Bearer {token}"},
-            )
-        except Exception:
-            return None
-        if response.status_code != 401 or attempt:
-            return response
-        with _DARAJA_TOKEN_LOCK:
-            _DARAJA_TOKEN, _DARAJA_TOKEN_EXPIRES = None, 0.0
-    return None
-
-def _daraja_timestamp():
-    return datetime.now(ZoneInfo("Africa/Nairobi")).strftime("%Y%m%d%H%M%S")
-
-def _daraja_password(timestamp: str) -> str:
-    raw = f"{DARAJA_SHORTCODE}{DARAJA_PASSKEY}{timestamp}".encode()
-    return base64.b64encode(raw).decode("ascii")
+        secret = ("*" * max(8, len(secret) - 4)) + (secret[-4:] if len(secret) > 4 else "")
+    return f"{PUBLIC_BASE_URL}/api/payhero/callback/{secret}" if PUBLIC_BASE_URL else ""
 
 def _normalise_mpesa_phone(phone: str) -> str:
     value = re.sub(r"[\s()\-]", "", (phone or "").strip())
@@ -4146,7 +4089,7 @@ def pay_start(req: PayStartReq, request: Request, user: str = Depends(current_us
             detail="You must accept the contribution and risk terms before starting an M-Pesa payment.",
         )
     limiter.check(f"pay-start:{user}", 10, 600)
-    if not _daraja_configured():
+    if not _payhero_configured():
         raise HTTPException(status_code=503, detail="M-Pesa payments are not set up yet. Please try again later.")
     conn = get_db_conn(); cur = conn.cursor()
     try:
@@ -4169,34 +4112,35 @@ def pay_start(req: PayStartReq, request: Request, user: str = Depends(current_us
     if amount is None or amount < 1:
         raise HTTPException(status_code=503, detail="The event price is not a valid whole number of Kenyan shillings. Please contact support.")
     reference = "am" + secrets.token_hex(5)
-    timestamp = _daraja_timestamp()
     body = {
-        "BusinessShortCode": DARAJA_SHORTCODE,
-        "Password": _daraja_password(timestamp),
-        "Timestamp": timestamp,
-        "TransactionType": DARAJA_TRANSACTION_TYPE,
-        "Amount": amount,
-        "PartyA": phone,
-        "PartyB": DARAJA_SHORTCODE,
-        "PhoneNumber": phone,
-        "CallBackURL": _daraja_callback_url(),
-        "AccountReference": reference[:12],
-        "TransactionDesc": "Event unlock",
+        "amount": amount,
+        "phone_number": phone,
+        "channel_id": int(PAYHERO_CHANNEL_ID),
+        "provider": "m-pesa",
+        "external_reference": reference,
+        "customer_name": user,
+        "callback_url": _payhero_callback_url(),
     }
-    response = _daraja_request("/mpesa/stkpush/v1/processrequest", body)
     try:
-        data = response.json() if response is not None else {}
-    except Exception:
-        data = {}
-    if response is None:
+        response = requests.post(
+            f"{PAYHERO_BASE_URL}/payments", json=body,
+            headers={"Authorization": _payhero_auth_header()}, timeout=15,
+        )
+    except requests.RequestException:
+        log.exception("PayHero payment request failed.")
         raise HTTPException(status_code=502, detail="Could not reach M-Pesa. Please try again.")
-    if response.status_code >= 400 or str(data.get("ResponseCode")) != "0":
-        log.warning("Daraja STK push was not accepted (HTTP %s).", response.status_code)
+    try:
+        data = response.json()
+    except ValueError:
+        data = {}
+    if not isinstance(data, dict):
+        data = {}
+    accepted = data.get("success") is True or data.get("status") == "QUEUED"
+    if response.status_code not in (200, 201) or not accepted:
+        log.warning("PayHero payment request was not accepted (HTTP %s).", response.status_code)
         raise HTTPException(status_code=502, detail="M-Pesa did not accept the payment request. Check the number and try again.")
+    payhero_reference = data.get("reference")
     checkout_id = data.get("CheckoutRequestID")
-    merchant_id = data.get("MerchantRequestID")
-    if not isinstance(checkout_id, str) or not checkout_id:
-        raise HTTPException(status_code=502, detail="M-Pesa did not return a payment request ID. Please try again.")
     now = _utc_iso()
     with _PAY_LOCK:
         conn = get_db_conn(); cur = conn.cursor()
@@ -4207,7 +4151,7 @@ def pay_start(req: PayStartReq, request: Request, user: str = Depends(current_us
                 "reference": reference, "email": user, "event_key": ekey, "event_id": ev["event_id"],
                 "release_date": ekey.split("|")[0], "amount_kes": amount,
                 "currency": "KES", "method": "PAID", "status": "PENDING", "created_at": now, "paid_at": None,
-                "merchant_request_id": merchant_id, "checkout_request_id": checkout_id})
+                "payhero_reference": payhero_reference, "checkout_request_id": checkout_id})
             _setting_set(conn, cur, PAY_PAYMENTS_KEY, payments, PAY_STORE_CHARS)
             conn.commit()
         except HTTPException:
@@ -4220,7 +4164,7 @@ def pay_start(req: PayStartReq, request: Request, user: str = Depends(current_us
     return {"reference": reference, "pending": True}
 
 def _fulfil_payment(reference: str, callback_amount=None, callback_receipt=None):
-    """Confirm payment directly with Daraja before granting access. Safe to call repeatedly."""
+    """Confirm payment directly with PayHero before granting access. Safe to call repeatedly."""
     conn = get_db_conn(); cur = conn.cursor()
     try:
         payments = _setting_get(cur, ph_for(conn), PAY_PAYMENTS_KEY) or {}
@@ -4231,46 +4175,47 @@ def _fulfil_payment(reference: str, callback_amount=None, callback_receipt=None)
         raise HTTPException(status_code=404, detail="Payment not found.")
     if pay.get("status") == "SUCCESS":
         return {"status": "SUCCESS", "event_id": pay.get("event_id")}
-    if not _daraja_configured() or not pay.get("checkout_request_id"):
+    if not _payhero_configured():
         return {"status": "PENDING", "event_id": pay.get("event_id")}
-    timestamp = _daraja_timestamp()
-    body = {
-        "BusinessShortCode": DARAJA_SHORTCODE,
-        "Password": _daraja_password(timestamp),
-        "Timestamp": timestamp,
-        "CheckoutRequestID": pay["checkout_request_id"],
-    }
-    response = _daraja_request("/mpesa/stkpushquery/v1/query", body)
     try:
-        result = response.json() if response is not None else {}
-    except Exception:
-        result = {}
-    if response is None or response.status_code >= 400:
+        response = requests.get(
+            f"{PAYHERO_BASE_URL}/transaction-status",
+            params={"reference": pay.get("payhero_reference") or reference},
+            headers={"Authorization": _payhero_auth_header()}, timeout=15,
+        )
+    except requests.RequestException:
+        log.exception("PayHero transaction status request failed.")
         return {"status": "PENDING", "event_id": pay.get("event_id")}
-    result_code = str(result.get("ResultCode", ""))
-    if result_code != "0":
-        description = str(result.get("ResultDesc", "")).lower()
-        if result_code in {"1032", "1037", "2001", "1"}:
-            _set_payment_status(reference, "FAILED", result)
-            return {"status": "FAILED", "event_id": pay.get("event_id")}
-        if result_code in {"1001", "1002", "1003", "500.001.1001", "500.001.1002"} or any(
-            word in description for word in ("processing", "pending", "initiated", "system busy")
-        ):
-            return {"status": "PENDING", "event_id": pay.get("event_id")}
-        if result_code:
-            _set_payment_status(reference, "FAILED", result)
-            return {"status": "FAILED", "event_id": pay.get("event_id")}
+    if response.status_code >= 400:
+        return {"status": "PENDING", "event_id": pay.get("event_id")}
+    try:
+        data = response.json()
+    except ValueError:
+        return {"status": "PENDING", "event_id": pay.get("event_id")}
+    if not isinstance(data, dict):
+        return {"status": "PENDING", "event_id": pay.get("event_id")}
+    result = data.get("result", data)
+    if not isinstance(result, dict):
+        return {"status": "PENDING", "event_id": pay.get("event_id")}
+    status = str(result.get("status", "")).upper()
+    result_code = result.get("ResultCode")
+    successful = status in ("SUCCESS", "COMPLETED") or result_code == 0 or result_code == "0"
+    if status in ("FAILED", "CANCELLED"):
+        _set_payment_status(reference, "FAILED", result)
+        return {"status": "FAILED", "event_id": pay.get("event_id")}
+    if not successful:
         return {"status": "PENDING", "event_id": pay.get("event_id")}
     expected_amount = _mpesa_amount(pay.get("amount_kes"))
-    query_amount = (_mpesa_amount(result.get("Amount")) if "Amount" in result else None)
-    if "Amount" in result and query_amount is None:
+    amount_key = next((key for key in ("amount", "Amount") if key in result), None)
+    query_amount = _mpesa_amount(result.get(amount_key)) if amount_key else None
+    if amount_key and query_amount is None:
         query_amount = -1
     if (
         expected_amount is None or expected_amount < 1
         or (callback_amount is not None and callback_amount != expected_amount)
         or (query_amount is not None and query_amount != expected_amount)
     ):
-        log.warning("M-Pesa payment amount mismatch for reference %s.", reference)
+        log.warning("PayHero payment amount mismatch for reference %s.", reference)
         _set_payment_status(reference, "FAILED", result, note="amount mismatch")
         return {"status": "FAILED", "event_id": pay.get("event_id")}
     with _PAY_LOCK:
@@ -4283,7 +4228,9 @@ def _fulfil_payment(reference: str, callback_amount=None, callback_receipt=None)
                 now = _utc_iso()
                 rec.update({
                     "status": "SUCCESS", "paid_at": now,
-                    "mpesa_receipt_number": result.get("MpesaReceiptNumber") or callback_receipt,
+                    "mpesa_receipt_number": (
+                        result.get("third_party_reference") or result.get("MpesaReceiptNumber") or callback_receipt
+                    ),
                 })
                 _grant_access(conn, cur, ph, rec["email"], rec["event_key"], {"type": "PAID", "at": now, "reference": reference})
                 _setting_set(conn, cur, PAY_PAYMENTS_KEY, payments, PAY_STORE_CHARS)
@@ -4357,36 +4304,48 @@ def pay_check(req: PayCheckReq, user: str = Depends(current_user)):
             unlocked = True
     return {"unlocked": unlocked, "checked": len(mine)}
 
-@app.post("/api/mpesa/callback/{secret}")
-async def mpesa_callback(secret: str, request: Request):
-    if not DARAJA_CALLBACK_SECRET or not hmac.compare_digest(
-        secret.encode("utf-8"), DARAJA_CALLBACK_SECRET.encode("utf-8")
+@app.post("/api/payhero/callback/{secret}")
+async def payhero_callback(secret: str, request: Request):
+    if not PAYHERO_CALLBACK_SECRET or not hmac.compare_digest(
+        secret.encode("utf-8"), PAYHERO_CALLBACK_SECRET.encode("utf-8")
     ):
         raise HTTPException(status_code=404, detail="Not found.")
     try:
         body = await request.json()
-        callback = ((body.get("Body") or {}).get("stkCallback") or {})
-        checkout_id = callback.get("CheckoutRequestID")
-        metadata_items = ((callback.get("CallbackMetadata") or {}).get("Item") or [])
-        amount_item = next((item for item in metadata_items if item.get("Name") == "Amount"), None)
-        callback_amount = _mpesa_amount(amount_item.get("Value")) if amount_item is not None else None
-        if amount_item is not None and callback_amount is None:
+        if not isinstance(body, dict):
+            raise HTTPException(status_code=400, detail="Invalid payment callback.")
+        callback = body.get("response") if isinstance(body.get("response"), dict) else body
+        external_reference = callback.get("external_reference") or body.get("external_reference")
+        provider_reference = callback.get("reference") or body.get("reference")
+        status = str(callback.get("status") or body.get("status") or "").upper()
+        amount_value = callback.get("amount", body.get("amount"))
+        callback_amount = _mpesa_amount(amount_value) if amount_value is not None else None
+        if amount_value is not None and callback_amount is None:
             callback_amount = -1
-        receipt_item = next((item for item in metadata_items if item.get("Name") == "MpesaReceiptNumber"), None)
-        callback_receipt = receipt_item.get("Value") if receipt_item is not None else None
-        conn = get_db_conn(); cur = conn.cursor()
-        try:
-            payments = _setting_get(cur, ph_for(conn), PAY_PAYMENTS_KEY) or {}
-        finally:
-            cur.close(); conn.close()
-        reference = next(
-            (p.get("reference") for p in payments.values() if p.get("checkout_request_id") == checkout_id),
-            None,
+        callback_receipt = (
+            callback.get("third_party_reference") or callback.get("MpesaReceiptNumber")
+            or body.get("third_party_reference") or body.get("MpesaReceiptNumber")
         )
-        if reference:
-            _fulfil_payment(reference, callback_amount=callback_amount, callback_receipt=callback_receipt)
-    except Exception:
-        log.warning("M-Pesa callback could not be processed.")
+        if status in ("SUCCESS", "COMPLETED"):
+            conn = get_db_conn(); cur = conn.cursor()
+            try:
+                payments = _setting_get(cur, ph_for(conn), PAY_PAYMENTS_KEY) or {}
+            finally:
+                cur.close(); conn.close()
+            payment = payments.get(external_reference) if external_reference else None
+            if payment is None and provider_reference:
+                payment = payments.get(provider_reference)
+            if payment is None and provider_reference:
+                payment = next(
+                    (p for p in payments.values() if p.get("payhero_reference") == provider_reference),
+                    None,
+                )
+            reference = payment.get("reference") if payment else None
+            if reference:
+                _fulfil_payment(reference, callback_amount=callback_amount, callback_receipt=callback_receipt)
+    except ValueError:
+        log.warning("PayHero callback contained invalid JSON.")
+        raise HTTPException(status_code=400, detail="Invalid payment callback.")
     return {"ResultCode": 0, "ResultDesc": "Accepted"}
 
 # ---------------- admin: config, payments list, manual approval, review list ----------------
@@ -4402,17 +4361,16 @@ def get_pay_config(request: Request, admin: str = Depends(require_admin)):
         cfg = _pay_cfg_read(cur, ph_for(conn))
     finally:
         cur.close(); conn.close()
-    env = DARAJA_ENV if DARAJA_ENV in ("sandbox", "production") else "unset"
-    callback_url = _daraja_callback_url(mask_secret=True)
+    callback_url = _payhero_callback_url(mask_secret=True)
     if not callback_url:
-        callback_url = _base_url(request) + "/api/mpesa/callback/not-configured"
-    return {"config": cfg, "daraja_configured": _daraja_configured(), "env": env, "callback_url": callback_url}
+        callback_url = _base_url(request) + "/api/payhero/callback/not-configured"
+    return {"config": cfg, "payhero_configured": _payhero_configured(), "callback_url": callback_url}
 
 @app.post("/api/admin/pay-config")
 def save_pay_config(req: PayConfigReq, admin: str = Depends(require_admin)):
     price = _num(req.price_kes, 1, 200000, "price_kes")
-    if req.enabled and not _daraja_configured():
-        raise HTTPException(status_code=400, detail="Configure the Daraja environment, credentials, callback secret, and HTTPS public base URL before turning payments on.")
+    if req.enabled and not _payhero_configured():
+        raise HTTPException(status_code=400, detail="Configure the PayHero auth token, channel ID, callback secret, and HTTPS public base URL before turning payments on.")
     if not float(price).is_integer():
         raise HTTPException(status_code=422, detail="'price_kes' must be a whole number of Kenyan shillings.")
     cfg = {"enabled": bool(req.enabled), "price_kes": int(price), "free_first_event": bool(req.free_first_event)}
@@ -7783,7 +7741,7 @@ def index():
       document.getElementById("payEnabled").checked = c.config.enabled;
       document.getElementById("payFree").checked = c.config.free_first_event;
       document.getElementById("payPrice").value = c.config.price_kes;
-      status.innerHTML = `M-Pesa (Daraja): <strong>${c.daraja_configured ? "configured (" + esc(c.env) + ")" : "NOT CONFIGURED"}</strong><br>Callback URL: <strong>${esc(c.callback_url)}</strong>`;
+      status.innerHTML = `PayHero (M-Pesa Till): <strong>${c.payhero_configured ? "configured" : "NOT CONFIGURED"}</strong><br>Callback URL: <strong>${esc(c.callback_url)}</strong>`;
       const s = p.summary;
       document.getElementById("paySummary").innerText = `Revenue: KSh ${Number(s.revenue_kes).toLocaleString()} | Paid unlocks: ${s.paid_count} | Free unlocks: ${s.free_count} | Admin approvals: ${s.admin_count} | Pending: ${s.pending}`;
       const ev = Object.keys(s.by_event).sort().reverse();
