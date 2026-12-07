@@ -884,6 +884,123 @@ def _fetch_finnhub_calendar_surprises():
         })
     return sorted(surprises, key=lambda event: event["date"], reverse=True)[:20]
 
+_UPCOMING_CALENDAR_CACHE = {"expires_at": 0.0, "events": []}
+_UPCOMING_CALENDAR_CACHE_LOCK = threading.Lock()
+_UPCOMING_CALENDAR_TTL_SECONDS = 900
+_FINNHUB_UPCOMING_RULES = (
+    ("USD_NFP", {"us", "united states"}, ("nonfarm payroll", "non-farm payroll", "non farm payroll", "nonfarm employment"), ("adp", "private")),
+    ("USD_CPI", {"us", "united states"}, ("consumer price index", "cpi"), ("core", "ppi", "producer", "yoy", "year-over-year")),
+    ("USD_PPI", {"us", "united states"}, ("producer price index", "ppi"), ("yoy", "year-over-year")),
+    ("USD_FOMC", {"us", "united states"}, ("federal funds rate", "fed interest rate decision", "fomc rate", "interest rate decision"), ("minutes",)),
+    ("USD_PCE", {"us", "united states"}, ("personal consumption expenditures", "core pce", "pce price"), ("income", "spending")),
+    ("USD_ISM_SRV", {"us", "united states"}, ("ism services", "services pmi", "non-manufacturing pmi"), ("s&p", "flash")),
+    ("GBP_CPI", {"gb", "uk", "united kingdom"}, ("consumer price index", "cpi"), ("ppi", "producer")),
+    ("GBP_JOBS", {"gb", "uk", "united kingdom"}, ("employment change", "claimant count", "unemployment rate", "earnings", "payroll"), ()),
+    ("EUR_CPI", {"eu", "ez", "euro area", "eurozone"}, ("consumer price index", "hicp", "cpi"), ("core", "producer")),
+    ("EUR_PMI", {"eu", "ez", "euro area", "eurozone"}, ("pmi", "purchasing managers"), ()),
+    ("EUR_ECB", {"eu", "ez", "euro area", "eurozone"}, ("ecb", "european central bank", "interest rate decision"), ("survey",)),
+    ("EUR_DE_CPI", {"de", "germany"}, ("consumer price index", "cpi", "hicp"), ("core", "producer")),
+    ("EUR_ZEW", {"de", "germany"}, ("zew",), ()),
+    ("CAD_BOC", {"ca", "canada"}, ("bank of canada", "boc", "interest rate decision"), ("survey",)),
+    ("CAD_CPI", {"ca", "canada"}, ("consumer price index", "cpi"), ("core", "producer")),
+    ("CAD_JOBS", {"ca", "canada"}, ("employment change", "employment", "unemployment rate"), ("adp",)),
+    ("CAD_RETAIL", {"ca", "canada"}, ("retail sales",), ()),
+    ("AUD_RBA", {"au", "australia"}, ("reserve bank of australia", "rba", "interest rate decision"), ("survey",)),
+    ("AUD_CPI", {"au", "australia"}, ("consumer price index", "cpi"), ("core", "producer")),
+    ("AUD_JOBS", {"au", "australia"}, ("employment change", "employment", "unemployment rate"), ("adp",)),
+    ("AUD_RETAIL", {"au", "australia"}, ("retail sales",), ()),
+    ("AUD_CHINA_PMI", {"cn", "china"}, ("pmi", "purchasing managers"), ()),
+)
+
+def _finnhub_release_utc(value):
+    text = str(value or "").strip()
+    if not text:
+        return None
+    try:
+        parsed = datetime.fromisoformat(text.replace("Z", "+00:00"))
+    except ValueError:
+        for fmt in ("%Y-%m-%d %H:%M:%S", "%Y-%m-%d %H:%M", "%Y-%m-%d"):
+            try:
+                parsed = datetime.strptime(text, fmt)
+                break
+            except ValueError:
+                parsed = None
+        if parsed is None:
+            return None
+    if parsed.tzinfo is None:
+        parsed = parsed.replace(tzinfo=timezone.utc)
+    return parsed.astimezone(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+
+def _map_finnhub_upcoming_event(item):
+    country = str(item.get("country", "")).strip().lower()
+    title = str(item.get("event", "")).strip().lower()
+    for event_id, countries, include_terms, exclude_terms in _FINNHUB_UPCOMING_RULES:
+        if country not in countries:
+            continue
+        if not any(term in title for term in include_terms):
+            continue
+        if any(term in title for term in exclude_terms):
+            continue
+        return event_id
+    return None
+
+def _fetch_finnhub_upcoming_calendar():
+    if not FINNHUB_API_KEY:
+        raise HTTPException(status_code=503, detail="Finnhub calendar is not configured.")
+    now = datetime.now(timezone.utc)
+    with _UPCOMING_CALENDAR_CACHE_LOCK:
+        if time.time() < _UPCOMING_CALENDAR_CACHE["expires_at"]:
+            return list(_UPCOMING_CALENDAR_CACHE["events"])
+    today = now.date()
+    try:
+        response = requests.get(
+            "https://finnhub.io/api/v1/calendar/economic",
+            params={
+                "from": today.isoformat(),
+                "to": (today + timedelta(days=14)).isoformat(),
+                "token": FINNHUB_API_KEY,
+            },
+            timeout=8,
+        )
+        response.raise_for_status()
+        payload = response.json()
+    except (requests.RequestException, ValueError) as e:
+        log.warning("Finnhub upcoming calendar unavailable: %s", _first_line(e))
+        raise HTTPException(status_code=502, detail="Could not load the Finnhub economic calendar.")
+    if not isinstance(payload, dict) or "error" in payload or not isinstance(payload.get("economicCalendar"), list):
+        log.warning("Finnhub returned an invalid upcoming economic calendar.")
+        raise HTTPException(status_code=502, detail="Finnhub returned an invalid economic calendar.")
+    events = []
+    for item in payload["economicCalendar"]:
+        if not isinstance(item, dict):
+            continue
+        event_id = _map_finnhub_upcoming_event(item)
+        release_utc = _finnhub_release_utc(item.get("time"))
+        if not event_id or not release_utc or release_utc < now.strftime("%Y-%m-%dT%H:%M:%SZ"):
+            continue
+        estimate = item.get("estimate")
+        try:
+            estimate = float(estimate) if estimate not in (None, "") else None
+            if estimate is not None and not math.isfinite(estimate):
+                estimate = None
+        except (TypeError, ValueError):
+            estimate = None
+        events.append({
+            "event_id": event_id,
+            "release_utc": release_utc,
+            "estimate": estimate,
+            "event": str(item.get("event", "")),
+        })
+    events.sort(key=lambda event: (event["release_utc"], event["event_id"]))
+    with _UPCOMING_CALENDAR_CACHE_LOCK:
+        _UPCOMING_CALENDAR_CACHE["events"] = events
+        _UPCOMING_CALENDAR_CACHE["expires_at"] = time.time() + _UPCOMING_CALENDAR_TTL_SECONDS
+    return list(events)
+
+@app.get("/api/admin/upcoming-calendar")
+def upcoming_calendar(admin: str = Depends(require_admin)):
+    return {"events": _fetch_finnhub_upcoming_calendar()}
+
 def _fetch_yahoo_pct_change(symbol: str, trading_days: int) -> float:
     response = requests.get(
         f"https://query1.finance.yahoo.com/v8/finance/chart/{requests.utils.quote(symbol, safe='')}",
@@ -969,6 +1086,17 @@ def _calendar_surprise(calendar, countries, include_terms, exclude_terms=()):
             return round(float(value), 4)
     return None
 
+def _calendar_match_item(calendar, countries, include_terms, exclude_terms=()):
+    for item in calendar:
+        country = str(item.get("country", "")).lower()
+        event = str(item.get("event", "")).lower()
+        if country not in countries or not any(term in event for term in include_terms):
+            continue
+        if any(term in event for term in exclude_terms):
+            continue
+        return item
+    return None
+
 def _calendar_autofetch_inputs(calendar, icsa_delta):
     mappings = {
         "adp_surp": ({"us", "united states"}, ("adp nonfarm", "adp employment")),
@@ -1028,6 +1156,56 @@ def _calendar_autofetch_inputs(calendar, icsa_delta):
                 inputs["pce_cons"] = float(estimate)
     if icsa_delta is not None:
         inputs["us_claims_norm"] = round(icsa_delta / 30.0, 4)
+    adp = _calendar_match_item(calendar, {"us", "united states"}, ("adp nonfarm", "adp employment"))
+    if adp:
+        for source, target in (("actual", "nfp_adp"), ("estimate", "nfp_adp_c")):
+            try:
+                value = float(adp[source])
+                if math.isfinite(value):
+                    inputs[target] = value
+            except (KeyError, TypeError, ValueError):
+                pass
+    nfp = _calendar_match_item(
+        calendar, {"us", "united states"}, ("nonfarm payroll", "non-farm payroll"),
+        ("adp", "private", "unemployment"),
+    )
+    if nfp:
+        try:
+            estimate = float(nfp["estimate"])
+            if math.isfinite(estimate):
+                inputs["nfp_cons"] = estimate
+        except (KeyError, TypeError, ValueError):
+            pass
+    cpi = _calendar_match_item(
+        calendar, {"us", "united states"}, ("cpi", "consumer price"),
+        ("core", "yoy", "year-over-year", "ppi", "producer"),
+    )
+    if cpi and any(term in str(cpi.get("event", "")).lower() for term in ("mom", "month-over-month", "month over month")):
+        try:
+            estimate = float(cpi["estimate"])
+            if math.isfinite(estimate):
+                inputs["cpi_cons"] = estimate
+        except (KeyError, TypeError, ValueError):
+            pass
+    ppi = _calendar_match_item(
+        calendar, {"us", "united states"}, ("ppi", "producer price"),
+        ("yoy", "year-over-year"),
+    )
+    if ppi and any(term in str(ppi.get("event", "")).lower() for term in ("mom", "month-over-month", "month over month")):
+        try:
+            estimate = float(ppi["estimate"])
+            if math.isfinite(estimate):
+                inputs["ppi_cons"] = estimate
+        except (KeyError, TypeError, ValueError):
+            pass
+    core_cpi_item = _calendar_match_item(calendar, {"us", "united states"}, ("core cpi", "core consumer price"))
+    if core_cpi_item:
+        try:
+            surprise = float(core_cpi_item["actual"]) - float(core_cpi_item["estimate"])
+            if math.isfinite(surprise):
+                inputs["fomc_cpi"] = round(surprise, 4)
+        except (KeyError, TypeError, ValueError):
+            pass
     return inputs
 
 @app.get("/api/autofetch")
@@ -1039,10 +1217,12 @@ def autofetch_data(request: Request, user: str = Depends(require_admin)):
         raise HTTPException(status_code=422, detail="'primary_pair' is not supported for auto-fetch.")
     icsa_vals = fetch_fred_obs("ICSA", 6)
     ccsa_vals = fetch_fred_obs("CCSA", 6)
+    dgs2_vals = fetch_fred_obs("DGS2", 7)
 
     icsa_delta = round((icsa_vals[0] - icsa_vals[4]) / 1000.0, 1) if len(icsa_vals) >= 5 else None
     claims_delta = round((icsa_vals[0] - icsa_vals[4]) / 1000.0, 1) if len(icsa_vals) >= 5 else None
     ccsa_delta = round((ccsa_vals[0] - ccsa_vals[4]) / 1000.0, 1) if len(ccsa_vals) >= 5 else None
+    us2y_change_bps = round((dgs2_vals[0] - dgs2_vals[5]) * 100, 1) if len(dgs2_vals) >= 6 else None
     oil_pct = fetch_wti_oil_pct()
 
     # GBP / EUR energy inputs: Brent crude (daily) and EU natural gas (monthly)
@@ -1097,7 +1277,7 @@ def autofetch_data(request: Request, user: str = Depends(require_admin)):
         auto_inputs["iron_ore_5d_pct_norm"] = round(market_series["iron"] / 3.0, 4)
     source_note = "Live Federal Reserve (FRED API) & WTI Crude Feed" if FRED_API_KEY else "Live Federal Reserve Public CSV & WTI Crude Feed"
     provider_status = {
-        "FRED": "succeeded" if any((icsa_vals, ccsa_vals, brent, eu_gas)) else "returned empty",
+        "FRED": "succeeded" if any((icsa_vals, ccsa_vals, brent, eu_gas, dgs2_vals)) else "returned empty",
         "Cleveland Fed": "succeeded" if cleveland_data is not None else "returned empty",
         "Yahoo Finance": "succeeded" if any(value is not None for value in market_series.values()) else "returned empty",
         "Twelve Data": "succeeded" if atr_data is not None else "returned empty",
@@ -1111,6 +1291,7 @@ def autofetch_data(request: Request, user: str = Depends(require_admin)):
                 "cpi_clev": cleveland_data.get("cpi_clev") if cleveland_data else None},
         "gbp": {"uk_gas_petrol_pct": brent_pct},
         "eur": {"ttf_gas_brent_pct": eur_energy_pct},
+        "fomc": {"us2y_change_bps": us2y_change_bps},
         "market_data": {
             "twelve_data_atr": atr_data,
             "primary_pair": ({"atr_14_pips": atr_data["atr_15m_pips"],
@@ -2707,6 +2888,8 @@ def decode_catalyst(event_id: str, data: dict, user: str = Depends(require_admin
 # (stored in site_settings under setting_key = "active_calendar_events")
 # ---------------------------------------------------------------------------
 EVENTS_KEY = "active_calendar_events"
+MACRO_HISTORY_KEY = "macro_history"
+MACRO_HISTORY_MAX_CHARS = 3_000_000
 EVENT_MODULES = {
     "USD": ("NFP", "CPI", "PPI", "FOMC", "PCE", "ISM_SRV"),
     "GBP": ("CPI", "JOBS"),
@@ -2819,6 +3002,19 @@ def publish_event(req: PublishEventReq, admin: str = Depends(require_admin)):
             events[event_id] = record
             _write_events(conn, cur, events)
             if record["released"]:
+                history = _setting_get(cur, ph_for(conn), MACRO_HISTORY_KEY) or {}
+                if not isinstance(history, dict):
+                    history = {}
+                entries = history.setdefault(event_id, [])
+                if not isinstance(entries, list):
+                    entries = []
+                    history[event_id] = entries
+                entries.append({
+                    "release_utc": record["release_utc"],
+                    "inputs": record["inputs"],
+                })
+                history[event_id] = entries[-24:]
+                _setting_set(conn, cur, MACRO_HISTORY_KEY, history, MACRO_HISTORY_MAX_CHARS)
                 with _CPI_LOCK:
                     _release_touch(conn, cur, record)
             conn.commit()
@@ -2838,6 +3034,15 @@ def publish_event(req: PublishEventReq, admin: str = Depends(require_admin)):
         _notify_telegram_release(title, currency, "PROJECTION PUBLISHED", str(signal), event_id)
     return {"status": "ok", "event_id": event_id, "release_utc": record["release_utc"],
             "updated_at": record["updated_at"], "storage": DB_STATUS_MSG}
+
+@app.get("/api/admin/macro-history")
+def macro_history(admin: str = Depends(require_admin)):
+    conn = get_db_conn(); cur = conn.cursor()
+    try:
+        history = _setting_get(cur, ph_for(conn), MACRO_HISTORY_KEY) or {}
+    finally:
+        cur.close(); conn.close()
+    return {"macro_history": history if isinstance(history, dict) else {}}
 
 class PublishDecodeReq(BaseModel):
     event_id: str
@@ -3607,6 +3812,91 @@ def _read_release_rows():
     for row in rows:
         row.setdefault("outcome", "PENDING")
     return sorted(rows, key=lambda r: (r.get("release_date", ""), r.get("event_id", "")), reverse=True)
+
+@app.get("/api/admin/release-diagnostics")
+def release_diagnostics(admin: str = Depends(require_admin)):
+    conn = get_db_conn(); cur = conn.cursor()
+    try:
+        ph = ph_for(conn)
+        ledger = _setting_get(cur, ph, REL_LEDGER_KEY) or {}
+        history = _setting_get(cur, ph, MACRO_HISTORY_KEY) or {}
+    finally:
+        cur.close(); conn.close()
+    if not isinstance(ledger, dict):
+        ledger = {}
+    if not isinstance(history, dict):
+        history = {}
+    history_counts = {
+        event_id: len(entries) if isinstance(entries, list) else 0
+        for event_id, entries in history.items()
+    }
+    grouped = defaultdict(list)
+    for row in ledger.values():
+        if not isinstance(row, dict):
+            continue
+        event_id = str(row.get("event_id") or f"{row.get('currency', '')}_{row.get('module', '')}")
+        grouped[event_id].append(row)
+    for event_id in history_counts:
+        grouped.setdefault(event_id, [])
+
+    def summarize(rows, history_count=0):
+        hits = [row for row in rows if str(row.get("result", "")).upper() == "HIT"]
+        misses = [row for row in rows if str(row.get("result", "")).upper() == "MISS"]
+        traps = [row for row in rows if str(row.get("result", "")).upper() == "TRAP"]
+        scored = len(hits) + len(misses)
+        completed = scored + len(traps)
+
+        def average_score(selected):
+            values = []
+            for row in selected:
+                try:
+                    value = float(row.get("projection_score"))
+                except (TypeError, ValueError):
+                    continue
+                if math.isfinite(value):
+                    values.append(value)
+            return round(sum(values) / len(values), 2) if values else None
+
+        return {
+            "total_scored_calls": scored,
+            "hit_count": len(hits),
+            "miss_count": len(misses),
+            "trap_count": len(traps),
+            "hit_rate_pct": round(len(hits) / scored * 100, 1) if scored else None,
+            "trap_rate_pct": round(len(traps) / completed * 100, 1) if completed else None,
+            "average_hit_score": average_score(hits),
+            "average_miss_score": average_score(misses),
+            "history_entries": history_count,
+        }
+
+    all_rows = [row for rows in grouped.values() for row in rows]
+    overall = summarize(all_rows, sum(history_counts.values()))
+    catalysts = []
+    insights = []
+    for event_id, rows in sorted(grouped.items()):
+        metrics = summarize(rows, history_counts.get(event_id, 0))
+        catalysts.append({"event_id": event_id, **metrics})
+        if metrics["total_scored_calls"] >= 5 and metrics["hit_rate_pct"] < 50:
+            insights.append(
+                f"{event_id} is below 50% accuracy across {metrics['total_scored_calls']} scored calls. "
+                "Review its input quality and consider tightening its no-trade gate before changing the model."
+            )
+        elif (
+            metrics["total_scored_calls"] >= 5
+            and metrics["average_miss_score"] is not None
+            and metrics["average_hit_score"] is not None
+            and abs(metrics["average_miss_score"]) >= abs(metrics["average_hit_score"])
+        ):
+            insights.append(
+                f"{event_id} misses have at least as much average score magnitude as hits; "
+                "review calibration and whether a wider gate would avoid weak calls."
+            )
+    if not insights:
+        if overall["total_scored_calls"] < 5:
+            insights.append("Collect at least five HIT/MISS outcomes before drawing a reliable calibration conclusion.")
+        else:
+            insights.append("No catalyst currently meets the low-hit-rate warning threshold; continue monitoring the sample.")
+    return {"overall": overall, "catalysts": catalysts, "insights": insights}
 
 @app.get("/api/admin/release-ledger")
 def release_ledger(response: Response, admin: str = Depends(require_admin)):
@@ -4740,7 +5030,10 @@ def index():
         <button class="tab" id="tabPPI" onclick="switchTab('PPI')">🏭 PPI V2 Predictor</button>
         <button class="tab" id="tabFOMC" onclick="switchTab('FOMC')">🏛️ FOMC &amp; Fed Chair</button>
       </div>
-      <button class="btn desk-only" id="autoFetchBtn" onclick="autoFetch()">⚡ Auto-Fetch Latest Fed &amp; Oil Data</button>
+      <div style="display:flex; gap:0.5rem; flex-wrap:wrap;">
+        <button class="btn desk-only" id="autoFetchBtn" onclick="autoFetch()">⚡ Auto-Fetch Latest Fed &amp; Oil Data</button>
+        <button class="btn-outline desk-only" id="loadPreviousBtn" onclick="loadPreviousMonthActuals()">⏪ Load Previous Month's Actuals</button>
+      </div>
     </div>
     <p id="fetchStatus" class="desk-only" style="font-size:0.8rem; color:var(--gold); margin-bottom:1rem;"></p>
     <p id="adminDraftStatus" class="desk-only" aria-live="polite" style="font-size:0.72rem; color:var(--muted); margin:-0.7rem 0 0.8rem;"></p>
@@ -5506,6 +5799,48 @@ def index():
   let ppiLoaded = false;
   let fomcLoaded = false;
 
+  async function loadPreviousMonthActuals() {
+    const btn = document.getElementById("loadPreviousBtn");
+    const status = document.getElementById("fetchStatus");
+    if (btn) { btn.disabled = true; btn.innerText = "⏳ Loading history..."; }
+    try {
+      const res = await fetch("/api/admin/macro-history", { cache: "no-store" });
+      if (!res.ok) throw new Error("Could not load macro history.");
+      const data = await res.json();
+      const history = data.macro_history || {};
+      const mappings = [
+        ["USD_NFP", "ism_services_emp", "nfp_isms_p"],
+        ["USD_NFP", "ism_mfg_emp", "nfp_ismm_p"],
+        ["USD_NFP", "nfib_hiring_actual", "nfp_nfib_p"],
+        ["USD_CPI", "ism_srv_prices", "cpi_srvp_p"],
+        ["USD_CPI", "ism_mfg_prices", "cpi_mfgp_p"],
+        ["USD_PPI", "ism_srv_prices", "ppi_srvp_p"],
+        ["USD_PPI", "ism_mfg_prices", "ppi_mfgp_p"],
+        ["USD_PPI", "regional_fed_prices", "ppi_fed_p"],
+        ["GBP_CPI", "uk_srv_pmi_prices", "gbpcpi_uk_srv_pmi_prices_prev"],
+        ["EUR_CPI", "hcob_srv_prices", "eurcpi_hcob_srv_prices_prev"]
+      ];
+      let filled = 0;
+      mappings.forEach(([eventId, sourceKey, targetId]) => {
+        const entries = history[eventId];
+        const last = Array.isArray(entries) && entries.length ? entries[entries.length - 1] : null;
+        const value = last && last.inputs ? last.inputs[sourceKey] : null;
+        const input = document.getElementById(targetId);
+        if (input && value !== null && value !== undefined && Number.isFinite(Number(value))) {
+          input.value = value;
+          filled++;
+        }
+      });
+      status.innerText = filled
+        ? `✅ Loaded ${filled} previous-month value${filled === 1 ? "" : "s"} from published macro history.`
+        : "No matching published macro history was found yet.";
+    } catch (err) {
+      status.innerText = `⚠️ Could not load previous actuals: ${err.message || "unknown error"}.`;
+    } finally {
+      if (btn) { btn.disabled = false; btn.innerText = "⏪ Load Previous Month's Actuals"; }
+    }
+  }
+
   async function autoFetch() {
     const btn = document.getElementById("autoFetchBtn");
     const status = document.getElementById("fetchStatus");
@@ -5564,6 +5899,18 @@ def index():
           e.value = data.eur.ttf_gas_brent_pct;
       }
       const autoInputs = data.auto_inputs || {};
+      [
+        ["nfp_adp", "nfp_adp"], ["nfp_adp_c", "nfp_adp_c"], ["nfp_cons", "nfp_cons"],
+        ["cpi_cons", "cpi_cons"], ["ppi_cons", "ppi_cons"], ["fomc_cpi", "fomc_cpi"]
+      ].forEach(([field, inputId]) => {
+        const input = document.getElementById(inputId);
+        const value = autoInputs[field];
+        if (input && value !== null && value !== undefined && Number.isFinite(Number(value)))
+          input.value = value;
+      });
+      const us2y = data.fomc && data.fomc.us2y_change_bps;
+      if (us2y !== null && us2y !== undefined && Number.isFinite(Number(us2y)))
+        document.getElementById("fomc_us2y").value = us2y;
       NEW_CATALYST_KEYS.forEach(key => {
         const mod = MODS[key];
         mod.fields.forEach(field => {
@@ -6669,7 +7016,10 @@ def index():
     return `<div class="card desk-only sched-box" id="sched_${key}">
       <h2><span>📅 Schedule &amp; Publish — ${FLAG[m.cur]} ${esc(m.title)}</span></h2>
       <label>Release Date &amp; Time (your local time — saved as UTC)</label>
-      <input type="datetime-local" id="rel_${key}" style="margin-bottom:0.85rem;" />
+      <div style="display:flex; gap:0.5rem; align-items:center; flex-wrap:wrap; margin-bottom:0.85rem;">
+        <input type="datetime-local" id="rel_${key}" style="flex:1; min-width:15rem; margin:0;" />
+        <button class="btn-outline" onclick="autoFillNextReleaseDate('${key}')">📅 Auto-Fill Next Release Date</button>
+      </div>
       <button class="btn-outline" style="width:100%; margin-bottom:0.6rem;" onclick="publishEvent('${key}', false)">⏳ Step 1: Schedule Countdown (no projection shown)</button>
       <button class="btn btn-publish" onclick="publishEvent('${key}', true)">📡 Step 2: Release Projection to Clients</button>
       <button class="btn-outline" style="width:100%; margin-top:0.6rem; border-color:var(--gold-bright); color:var(--gold-bright);" onclick="publishDecode('${key}')">📣 Step 3: Send Decoded Result to Clients (decode below first)</button>
@@ -6677,6 +7027,34 @@ def index():
       <button class="btn-outline wa-copy" style="width:100%; margin-top:0.6rem;" onclick="copyWhatsAppAlert('${key}')">📋 Copy WhatsApp Alert</button>
       <p id="pubst_${key}" style="font-size:0.8rem; margin-top:0.5rem; color:var(--gold);"></p>
     </div>`;
+  }
+
+  async function autoFillNextReleaseDate(key) {
+    const status = document.getElementById("pubst_" + key);
+    try {
+      const res = await fetch("/api/admin/upcoming-calendar", { cache: "no-store" });
+      if (!res.ok) {
+        const data = await res.json().catch(() => ({}));
+        throw new Error(errText(data));
+      }
+      const data = await res.json();
+      const eventId = key === "GBP_JOBS_V3" ? "GBP_JOBS" : key;
+      const upcoming = (data.events || []).find(event => event.event_id === eventId);
+      if (!upcoming) {
+        if (status) status.innerText = `No upcoming Finnhub release found for ${eventId} in the next 14 days.`;
+        return;
+      }
+      const release = new Date(upcoming.release_utc);
+      if (Number.isNaN(release.getTime())) throw new Error("Finnhub returned an invalid release time.");
+      const localValue = new Date(release.getTime() - release.getTimezoneOffset() * 60000)
+        .toISOString().slice(0, 16);
+      const input = document.getElementById("rel_" + key);
+      if (!input) throw new Error("The release date field is not available.");
+      input.value = localValue;
+      if (status) status.innerText = `✅ Filled from Finnhub: ${upcoming.event} (${release.toLocaleString()}).`;
+    } catch (err) {
+      if (status) status.innerText = `⚠️ Could not auto-fill release date: ${err.message || "unknown error"}.`;
+    }
   }
 
   async function copyWhatsAppAlert(eventId) {
@@ -7488,6 +7866,8 @@ def index():
   // ---- admin Release Ledger: hit / miss / trap for every release ----
   let relRows = [];
   let relStats = {};
+  let relDiagnostics = null;
+  let relDiagnosticsError = "";
   let relFilter = "ALL";
   const REL_PILL = { HIT: "hit", MISS: "miss", TRAP: "trap", INLINE: "done", "NO CALL": "done", PENDING: "up" };
 
@@ -7499,6 +7879,17 @@ def index():
       <p style="font-size:0.8rem; color:var(--muted); margin:0.7rem 0;">A release is added when you publish its projection and completed when you send its decoder result. HIT = projection matched the print. MISS = print went the other way. TRAP = the decoder flagged a divergence trap. INLINE = print was flat. NO CALL = no directional projection.</p>
       <div class="cur-filter">${chips}</div>
       <p id="relOutcomeRate" style="font-size:0.85rem; color:var(--gold-bright); font-weight:700; margin:0.5rem 0;">Rolling outcome win rate: —</p>
+      <h3 style="margin-top:0.85rem;">Empirical Performance &amp; Calibration</h3>
+      <div style="overflow-x:auto;"><table>
+        <thead><tr><th>Catalyst</th><th>Scored Calls</th><th>Win / Hit</th><th>Trap Rate</th><th>Avg HIT Score</th><th>Avg MISS Score</th><th>History</th></tr></thead>
+        <tbody id="relDiagnostics"><tr><td colspan="7" style="color:var(--muted);">Loading diagnostics...</td></tr></tbody>
+      </table></div>
+      <div style="margin:0.65rem 0 0.9rem;">
+        <strong>Calibration insights</strong>
+        <ul id="relInsights" style="margin:0.35rem 0 0 1.2rem; color:var(--muted); font-size:0.82rem;">
+          <li>Loading diagnostics...</li>
+        </ul>
+      </div>
       <div style="overflow-x:auto;"><table>
         <thead><tr><th>Release</th><th>Releases</th><th>Hit</th><th>Miss</th><th>Trap</th><th>Inline</th><th>No Call</th><th>Pending</th><th>Hit Rate</th></tr></thead>
         <tbody id="relStats"><tr><td colspan="9" style="color:var(--muted);">Loading...</td></tr></tbody>
@@ -7546,6 +7937,30 @@ def index():
         <td><select id="rl_o_${x.i}">${sel}</select> <button class="btn-outline" onclick="relOverride(${x.i})">Save</button></td>
         <td><select id="rl_out_${x.i}" style="width:auto; min-width:8rem;">${outcomes}</select> <button class="btn-outline" onclick="relOutcomeOverride(${x.i})">Save</button></td></tr>`;
     }).join("") : `<tr><td colspan="7" style="color:var(--muted);">Nothing to show for this filter.</td></tr>`;
+    relRenderDiagnostics();
+  }
+
+  function relRenderDiagnostics() {
+    const body = document.getElementById("relDiagnostics");
+    const insights = document.getElementById("relInsights");
+    if (!body || !insights) return;
+    if (relDiagnosticsError) {
+      body.innerHTML = `<tr><td colspan="7" style="color:var(--red);">${esc(relDiagnosticsError)}</td></tr>`;
+      insights.innerHTML = "<li>Diagnostics could not be loaded. Refresh to try again.</li>";
+      return;
+    }
+    if (!relDiagnostics) return;
+    const pct = value => value === null || value === undefined ? "—" : `${Number(value).toFixed(1)}%`;
+    const score = value => value === null || value === undefined ? "—" : Number(value).toFixed(2);
+    const line = (label, metric) => `<tr><td><strong>${esc(label)}</strong></td>
+      <td>${metric.total_scored_calls}</td><td>${pct(metric.hit_rate_pct)}</td><td>${pct(metric.trap_rate_pct)}</td>
+      <td>${score(metric.average_hit_score)}</td><td>${score(metric.average_miss_score)}</td><td>${metric.history_entries}</td></tr>`;
+    const catalysts = relDiagnostics.catalysts || [];
+    body.innerHTML = catalysts.length
+      ? catalysts.map(item => line(item.event_id, item)).join("") + line("Overall", relDiagnostics.overall)
+      : line("Overall", relDiagnostics.overall);
+    insights.innerHTML = (relDiagnostics.insights || []).map(note => `<li>${esc(note)}</li>`).join("")
+      || "<li>No calibration insights are available.</li>";
   }
 
   async function loadRelLedger() {
@@ -7559,6 +7974,16 @@ def index():
     } catch (e) {
       document.getElementById("relStats").innerHTML = `<tr><td colspan="9" style="color:var(--red);">Could not load the ledger. Tap Refresh to try again.</td></tr>`;
     }
+    try {
+      const res = await fetch("/api/admin/release-diagnostics", { cache: "no-store" });
+      if (!res.ok) throw new Error("Could not load performance diagnostics.");
+      relDiagnostics = await res.json();
+      relDiagnosticsError = "";
+    } catch (e) {
+      relDiagnostics = null;
+      relDiagnosticsError = e.message || "Could not load performance diagnostics.";
+    }
+    relRenderDiagnostics();
   }
 
   async function relOverride(i) {
