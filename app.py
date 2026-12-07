@@ -505,6 +505,7 @@ class RegisterReq(BaseModel):
     whatsapp: str
     password: str
     referral_code: Optional[str] = None
+    accepted_terms: bool = False
 
 class LoginReq(BaseModel):
     email: str
@@ -574,6 +575,11 @@ def increment_usage(email: str):
 
 @app.post("/api/register")
 def register_user(req: RegisterReq, request: Request, response: Response):
+    if req.accepted_terms is not True:
+        raise HTTPException(
+            status_code=400,
+            detail="You must agree to the Terms & Conditions and Risk Disclaimer to create an account.",
+        )
     limiter.check(f"register-ip:{client_ip(request)}", 10, 3600)
     full_name, email, whatsapp = validate_registration(req)
     _screen_signup(email)
@@ -4127,12 +4133,18 @@ def _mpesa_amount(value):
 class PayStartReq(BaseModel):
     event_id: str
     phone: str
+    accepted_terms: bool = False
 
 class PayCheckReq(BaseModel):
     event_id: str
 
 @app.post("/api/pay/start")
 def pay_start(req: PayStartReq, request: Request, user: str = Depends(current_user)):
+    if req.accepted_terms is not True:
+        raise HTTPException(
+            status_code=400,
+            detail="You must accept the contribution and risk terms before starting an M-Pesa payment.",
+        )
     limiter.check(f"pay-start:{user}", 10, 600)
     if not _daraja_configured():
         raise HTTPException(status_code=503, detail="M-Pesa payments are not set up yet. Please try again later.")
@@ -4651,6 +4663,19 @@ def index():
   .payment-step { flex:1; text-align:center; border:1px solid var(--border); border-radius:7px; padding:0.4rem 0.2rem; color:var(--muted); font-size:0.7rem; }
   .payment-step.active { color:var(--gold-bright); border-color:var(--gold); background:rgba(212,175,55,0.1); }
   .payment-step.complete { color:#34d399; border-color:#34d399; }
+  .desk-edit-range, .desk-edit-note { width:100%; min-width:8rem; background:#04140f; border:1px solid rgba(212,175,55,0.35); color:var(--text); padding:0.45rem; border-radius:6px; font:inherit; }
+  .desk-edit-range:focus, .desk-edit-note:focus { outline:2px solid rgba(243,207,101,0.55); border-color:var(--gold-bright); }
+  .terms-check { display:flex; align-items:flex-start; gap:0.5rem; color:var(--text); font-size:0.78rem; line-height:1.45; margin:0.65rem 0; }
+  .terms-check input { flex:0 0 auto; margin-top:0.18rem; accent-color:var(--gold); }
+  .terms-link { color:var(--gold-bright); text-decoration:underline; cursor:pointer; background:none; border:0; font:inherit; padding:0; }
+  .terms-footer { border-top:1px solid var(--border); margin-top:1.25rem; padding:1rem 0; text-align:center; }
+  .terms-modal { position:fixed; inset:0; z-index:1000; display:flex; align-items:center; justify-content:center; padding:1rem; background:rgba(0,0,0,0.78); }
+  .terms-dialog { width:min(760px,100%); max-height:85vh; overflow:auto; background:#08251c; border:1px solid var(--gold); border-radius:14px; padding:1.25rem; box-shadow:0 24px 70px rgba(0,0,0,0.55); }
+  .terms-dialog h2 { margin-top:1rem; }
+  .terms-dialog p { color:#d1d5db; font-size:0.88rem; margin:0.45rem 0; }
+  .terms-dialog ul { color:#d1d5db; font-size:0.86rem; padding-left:1.2rem; }
+  .terms-dialog li { margin:0.55rem 0; }
+  .terms-dialog-head { display:flex; align-items:center; justify-content:space-between; gap:0.7rem; position:sticky; top:-1.25rem; background:#08251c; padding:0.3rem 0 0.75rem; border-bottom:1px solid var(--border); }
   .event-focus { outline:2px solid var(--gold-bright); box-shadow:0 0 0 5px rgba(243,207,101,0.16), 0 0 28px rgba(212,175,55,0.18); }
   @media (max-width:680px) { body { padding:0.7rem; } .client-tools { grid-template-columns:1fr; } .risk-bar input { width:7rem !important; } .card { padding:1rem; } }
   #clientQueue { display: none; }
@@ -4671,6 +4696,12 @@ def index():
     <div id="regFields" class="hidden">
       <label>Full Name</label><input type="text" id="regName" placeholder="e.g. John Kamau" style="margin-bottom:0.75rem;" />
       <label>WhatsApp / Phone Number</label><input type="text" id="regPhone" placeholder="e.g. +254 712 345678" style="margin-bottom:0.75rem;" />
+      <div class="terms-check">
+        <input type="checkbox" id="registerTerms" required />
+        <div><label for="registerTerms" style="color:var(--text); font-size:inherit; margin:0;">I have read and agree to the Terms &amp; Conditions, Risk Disclaimer, and Educational-Only Policy.</label>
+          <button type="button" class="terms-link" onclick="openTerms()">Read terms</button>
+        </div>
+      </div>
     </div>
     <label>Email Address</label><input type="email" id="authEmail" placeholder="you@example.com" style="margin-bottom:0.75rem;" />
     <label>Password</label>
@@ -4685,6 +4716,7 @@ def index():
       <span id="togglePrompt">New to A&amp;M Group?</span>
       <a href="#" style="color:var(--gold); font-weight:700;" onclick="toggleAuthMode(); return false;" id="toggleLink">Create Account</a>
     </p>
+    <p style="text-align:center; margin-top:0.6rem;"><button type="button" class="terms-link" onclick="openTerms()">View Terms &amp; Risk Disclaimer</button></p>
     </div>
 
     <div id="resetView" class="hidden">
@@ -5139,6 +5171,26 @@ def index():
       <div id="payBanner"></div>
       <div id="clientQueueBody"><div class="card"><p style="color:var(--muted);">Loading the next event...</p></div></div>
     </div>
+    <footer class="terms-footer">
+      <button type="button" class="btn-outline" onclick="openTerms()">View Terms &amp; Risk Disclaimer</button>
+    </footer>
+  </div>
+  <div id="termsModal" class="terms-modal hidden" role="dialog" aria-modal="true" aria-labelledby="termsTitle" onclick="if(event.target===this) closeTerms()">
+    <div class="terms-dialog">
+      <div class="terms-dialog-head">
+        <h2 id="termsTitle" style="margin:0;">Terms of Use, Risk Disclaimer &amp; User Agreement</h2>
+        <button type="button" class="btn-outline" onclick="closeTerms()" aria-label="Close terms">Close</button>
+      </div>
+      <p>By creating an account or using this platform, you acknowledge and agree to the following:</p>
+      <ul>
+        <li><strong>Educational &amp; Informational Purposes Only.</strong> All market research, proxy scores, economic calendar tools, forecasts, and post-release decoders are strictly for educational and informational purposes only. They do not constitute personalized financial, investment, or trading advice, nor a recommendation to buy, sell, or hold any instrument.</li>
+        <li><strong>Contribution Toward Website Maintenance.</strong> Any monetary transfer made through this platform is solely a voluntary contribution toward server infrastructure, third-party market data feeds, and website maintenance. It is not payment for financial advice, regulated investment advisory services, or guaranteed trading signals, and no market outcome or signal delivery is guaranteed.</li>
+        <li><strong>High-Risk &amp; News Volatility Warning.</strong> Trading foreign exchange, gold (XAU/USD), and CFDs, particularly around high-impact economic releases, carries an extreme risk of loss, severe spread widening, slippage, and execution delays. You may lose some or all of your capital. Past backtest or historical results do not guarantee future outcomes.</li>
+        <li><strong>No Fiduciary Duty &amp; Limitation of Liability.</strong> A&amp;M Group is not a licensed broker, asset manager, or financial advisor and owes no fiduciary duty. You assume 100% responsibility for your own trading decisions, due diligence, position sizing, and capital. To the fullest extent permitted by law, you release A&amp;M Group, its owners, and operators from liability for financial losses, technical outages, interruptions, or third-party data delays.</li>
+        <li><strong>Your Responsibility.</strong> Use independent judgment, verify information with primary sources and your broker, and consult a qualified, appropriately licensed professional if you need personal financial guidance. You are responsible for ensuring your use of the service complies with applicable laws and regulations.</li>
+      </ul>
+      <p>These terms apply whenever you access or use the platform. If you do not agree, do not create an account, submit a contribution, or rely on the platform’s materials.</p>
+    </div>
   </div>
 </div>
 
@@ -5169,6 +5221,26 @@ def index():
   let focusedEventId = "";
   const initialReferralCode = (initialUrlParams.get("ref") || "").trim().toLowerCase();
   if (/^am[0-9a-f]{6}$/.test(initialReferralCode)) safeStorageSet("am_ref", initialReferralCode);
+
+  function openTerms() {
+    const modal = document.getElementById("termsModal");
+    if (!modal) return;
+    modal.classList.remove("hidden");
+    document.body.style.overflow = "hidden";
+    const closeButton = modal.querySelector("button");
+    if (closeButton) closeButton.focus();
+  }
+
+  function closeTerms() {
+    const modal = document.getElementById("termsModal");
+    if (!modal) return;
+    modal.classList.add("hidden");
+    document.body.style.overflow = "";
+  }
+
+  document.addEventListener("keydown", event => {
+    if (event.key === "Escape") closeTerms();
+  });
 
   function renderLogo(src) {
     if (!src) return;
@@ -5283,12 +5355,17 @@ def index():
     const email = document.getElementById("authEmail").value.trim();
     const password = document.getElementById("authPass").value.trim();
     if (!email || !password) { errorEl.innerText = "Please enter email and password."; return; }
+    if (isRegister && !document.getElementById("registerTerms").checked) {
+      errorEl.innerText = "Please agree to the Terms & Conditions and Risk Disclaimer to create an account.";
+      return;
+    }
 
     const url = isRegister ? "/api/register" : "/api/login";
     const body = isRegister
       ? { full_name: document.getElementById("regName").value.trim(), whatsapp: document.getElementById("regPhone").value.trim(), email, password }
       : { email, password };
     if (isRegister) {
+      body.accepted_terms = true;
       const referralCode = safeStorageGet("am_ref");
       if (referralCode && /^am[0-9a-f]{6}$/.test(referralCode)) body.referral_code = referralCode;
     }
@@ -5594,7 +5671,9 @@ def index():
       is_summer_school_month: document.getElementById("nfp_summer").checked
     };
     const res = await fetch("/api/predict-nfp", { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify(payload) });
-    renderForecast("nfp", await res.json(), true);
+    const data = await res.json();
+    rememberDeskResult("NFP", data, payload);
+    renderForecast("nfp", data, true);
   }
 
   async function calcCPI() {
@@ -5613,7 +5692,9 @@ def index():
       nfib_price_plans: Number(document.getElementById("cpi_nfib").value)
     };
     const res = await fetch("/api/predict-cpi", { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify(payload) });
-    renderForecast("cpi", await res.json(), false);
+    const data = await res.json();
+    rememberDeskResult("CPI", data, payload);
+    renderForecast("cpi", data, false);
   }
 
   function renderForecast(prefix, d, isEdge) {
@@ -5632,10 +5713,9 @@ def index():
     const metricLabel = isEdge ? `Edge: ${d.score > 0 ? "+" : ""}${d.score}K` : `Score: ${d.score > 0 ? "+" : ""}${d.score}`;
     document.getElementById(`${prefix}Score`).innerText = `${metricLabel} | Conf: ${d.confidence}%`;
     document.getElementById(`${prefix}Summary`).innerText = d.summary;
-    document.getElementById(`${prefix}Pairs`).innerHTML = d.pairs.map(p => {
-      const cls = p.direction.includes("BULLISH") ? "bull" : p.direction.includes("BEARISH") ? "bear" : "neut";
-      return `<tr><td><strong>${p.pair}</strong></td><td class="${cls}">${p.direction}</td><td>${p.range}</td><td style="color:var(--muted)">${p.note}</td></tr>`;
-    }).join("");
+    const key = prefix === "nfp" ? "NFP" : "CPI";
+    latestDeskResults[key] = d;
+    document.getElementById(`${prefix}Pairs`).innerHTML = pairRows(d.pairs, false, key);
   }
 
   async function decodeNFP() {
@@ -5754,8 +5834,8 @@ def index():
     return copyText(`${pair} ${kind}: ${prefix}${Math.abs(value)} pips`);
   }
 
-  function pairRows(pairs, clientActions = false) {
-    return pairs.map(p => {
+  function pairRows(pairs, clientActions = false, deskKey = null) {
+    return pairs.map((p, pairIndex) => {
       const cls = p.direction.includes("BULLISH") ? "bull" : p.direction.includes("BEARISH") ? "bear" : "neut";
       const hasTpSl = p.tp_pips !== null && p.tp_pips !== undefined &&
         p.sl_pips !== null && p.sl_pips !== undefined &&
@@ -5771,7 +5851,14 @@ def index():
           <button class="mini-copy" data-copy-kind="SL" data-copy-value="${esc(p.sl_pips)}" data-pair="${esc(p.pair)}" onclick="copyMt5Value(this)">Copy SL</button>
           <button class="mini-copy" data-copy-kind="LOT" data-stop="${esc(p.sl_pips)}" data-pair="${esc(p.pair)}" onclick="copyMt5Value(this)">Copy Lot</button></div>`
         : "";
-      return `<tr><td><strong>${esc(p.pair)}</strong></td><td class="${cls}">${esc(p.direction)}</td><td>${esc(tradePlan)}${actions}</td><td style="color:var(--muted)">${esc(p.note)}</td></tr>`;
+      const editable = deskKey && currentUser && currentUser.is_admin && viewMode === "desk";
+      const rangeCell = editable
+        ? `<input type="text" class="desk-edit-range" aria-label="Estimated 15 minute range for ${esc(p.pair)}" value="${esc(p.range)}" data-desk-key="${esc(deskKey)}" data-pair-index="${pairIndex}" />`
+        : esc(p.range || "");
+      const noteCell = editable
+        ? `<input type="text" class="desk-edit-note" aria-label="Execution note for ${esc(p.pair)}" value="${esc(p.note)}" data-desk-key="${esc(deskKey)}" data-pair-index="${pairIndex}" />`
+        : esc(p.note || "");
+      return `<tr><td><strong>${esc(p.pair)}</strong></td><td class="${cls}">${esc(p.direction)}</td><td>${editable ? rangeCell : tradePlan}${actions}</td><td style="color:var(--muted)">${noteCell}</td></tr>`;
     }).join("");
   }
   initializeClientPreferences();
@@ -5810,16 +5897,19 @@ def index():
   }
 
   function renderPPI(data) {
+    latestDeskResults.PPI = data;
     setVerdict("ppi", data, { up: "HOTTER (USD BULLISH / GOLD BEARISH)", down: "COOLER (USD BEARISH / GOLD BULLISH)", flat: "NO-TRADE / LOW EDGE" });
     document.getElementById("ppiTier").innerText = data.tier;
     document.getElementById("ppiScore").innerText = `Score: ${data.score > 0 ? "+" : ""}${data.score} | Gate: ±${data.buffer}`;
     document.getElementById("ppiSummary").innerText = data.summary;
-    document.getElementById("ppiPairs").innerHTML = pairRows(data.pairs);
+    document.getElementById("ppiPairs").innerHTML = pairRows(data.pairs, false, "PPI");
   }
 
   async function calcPPI() {
-    const { ok, data } = await apiPost("/api/predict-ppi", { user_email: currentUser ? currentUser.email : "", ...ppiPayload() });
+    const inputs = ppiPayload();
+    const { ok, data } = await apiPost("/api/predict-ppi", { user_email: currentUser ? currentUser.email : "", ...inputs });
     if (!ok) { document.getElementById("ppiSummary").innerText = errText(data); return; }
+    rememberDeskResult("PPI", data, inputs);
     renderPPI(data);
   }
 
@@ -5844,16 +5934,19 @@ def index():
   }
 
   function renderFOMC(data) {
+    latestDeskResults.FOMC = data;
     setVerdict("fomc", data, { up: "HAWKISH LEAN (USD BULLISH / GOLD BEARISH)", down: "DOVISH LEAN (USD BEARISH / GOLD BULLISH)", flat: "NO-TRADE / INLINE HOLD" });
     document.getElementById("fomcTier").innerText = data.crowded ? "CROWDED CONSENSUS (BUY RUMOR / SELL FACT RISK)" : "";
     document.getElementById("fomcScore").innerText = `Hawkish score: ${data.score > 0 ? "+" : ""}${data.score} | Gate: ±${data.gate} | Reversal risk: ${data.reversal_risk}`;
     document.getElementById("fomcSummary").innerText = data.summary;
-    document.getElementById("fomcPairs").innerHTML = pairRows(data.pairs);
+    document.getElementById("fomcPairs").innerHTML = pairRows(data.pairs, false, "FOMC");
   }
 
   async function calcFOMC() {
-    const { ok, data } = await apiPost("/api/predict-fomc", { user_email: currentUser ? currentUser.email : "", ...fomcPayload() });
+    const inputs = fomcPayload();
+    const { ok, data } = await apiPost("/api/predict-fomc", { user_email: currentUser ? currentUser.email : "", ...inputs });
     if (!ok) { document.getElementById("fomcSummary").innerText = errText(data); return; }
+    rememberDeskResult("FOMC", data, inputs);
     renderFOMC(data);
   }
 
@@ -5869,6 +5962,66 @@ def index():
 
   let viewMode = "desk";
   let signals = {};
+  const latestDeskResults = Object.create(null);
+  const latestDeskInputSnapshots = Object.create(null);
+
+  function normalizeDeskKey(key) {
+    return ({
+      USD_NFP: "NFP", USD_CPI: "CPI", USD_PPI: "PPI", USD_FOMC: "FOMC",
+      GBP_JOBS: "GBP_JOBS_V3"
+    })[key] || key;
+  }
+
+  function deskPairsTableId(key) {
+    key = normalizeDeskKey(key);
+    if (key === "NFP" || key === "CPI" || key === "PPI" || key === "FOMC")
+      return key.toLowerCase() + "Pairs";
+    const mod = MODS[key];
+    return mod ? mod.prefix + "Pairs" : "";
+  }
+
+  function rememberDeskResult(key, result, inputs) {
+    key = normalizeDeskKey(key);
+    latestDeskResults[key] = result;
+    if (inputs) {
+      const snapshot = { ...inputs };
+      delete snapshot.user_email;
+      latestDeskInputSnapshots[key] = JSON.stringify(snapshot);
+    }
+  }
+
+  function deskInputsMatch(key, inputs) {
+    key = normalizeDeskKey(key);
+    const snapshot = { ...inputs };
+    delete snapshot.user_email;
+    return latestDeskInputSnapshots[key] === JSON.stringify(snapshot);
+  }
+
+  function syncDeskPairEdits(key) {
+    key = normalizeDeskKey(key);
+    const result = latestDeskResults[key];
+    const table = document.getElementById(deskPairsTableId(key));
+    if (!result || !Array.isArray(result.pairs) || !table) return result;
+    Array.from(table.rows).forEach((row, index) => {
+      const pair = result.pairs[index];
+      if (!pair) return;
+      const range = row.querySelector(".desk-edit-range");
+      const note = row.querySelector(".desk-edit-note");
+      if (range) pair.range = range.value;
+      if (note) pair.note = note.value;
+    });
+    return result;
+  }
+
+  document.getElementById("appSection").addEventListener("input", event => {
+    const input = event.target;
+    if (!(input instanceof HTMLInputElement) ||
+        (!input.classList.contains("desk-edit-range") && !input.classList.contains("desk-edit-note"))) return;
+    const key = normalizeDeskKey(input.dataset.deskKey);
+    const index = Number(input.dataset.pairIndex);
+    const pair = latestDeskResults[key] && latestDeskResults[key].pairs && latestDeskResults[key].pairs[index];
+    if (pair) pair[input.classList.contains("desk-edit-range") ? "range" : "note"] = input.value;
+  });
 
   const MODULE_LABELS = {
     NFP:  { up: "USD BULLISH (BEAT / HOTTER)", down: "USD BEARISH (MISS / COOLER)", flat: "NO-TRADE / LOW EDGE" },
@@ -6006,13 +6159,19 @@ def index():
     try {
       await saveAdminDraftsNow();
       const inputs = payloadFor(mod);
-      const calc = await apiPost(MODULE_API[mod], { user_email: currentUser.email, ...inputs });
-      if (!calc.ok) { status.innerText = "Could not calculate: " + errText(calc.data); return; }
-      if (mod === "NFP") renderForecast("nfp", calc.data, true);
-      if (mod === "CPI") renderForecast("cpi", calc.data, false);
-      if (mod === "PPI") renderPPI(calc.data);
-      if (mod === "FOMC") renderFOMC(calc.data);
-      const pub = await apiPost("/api/admin/publish-signal", { module: mod, inputs, result: calc.data, updated_at: new Date().toISOString() });
+      let result = latestDeskResults[mod];
+      if (!result || !deskInputsMatch(mod, inputs)) {
+        const calc = await apiPost(MODULE_API[mod], { user_email: currentUser.email, ...inputs });
+        if (!calc.ok) { status.innerText = "Could not calculate: " + errText(calc.data); return; }
+        result = calc.data;
+        rememberDeskResult(mod, result, inputs);
+        if (mod === "NFP") renderForecast("nfp", result, true);
+        if (mod === "CPI") renderForecast("cpi", result, false);
+        if (mod === "PPI") renderPPI(result);
+        if (mod === "FOMC") renderFOMC(result);
+      }
+      result = syncDeskPairEdits(mod) || result;
+      const pub = await apiPost("/api/admin/publish-signal", { module: mod, inputs, result, updated_at: new Date().toISOString() });
       if (!pub.ok) { status.innerText = "Publish failed: " + errText(pub.data); return; }
       const where = pub.data.storage && !pub.data.storage.includes("Permanent") ? " WARNING: saved only to temporary storage (" + pub.data.storage + ")." : "";
       status.innerText = `✅ Published to clients (${fmtTime(pub.data.updated_at)}).${where}`;
@@ -6467,6 +6626,7 @@ def index():
     const m = MODS[key];
     const p = m.prefix;
     if (!document.getElementById(p + "Bias")) return;
+    latestDeskResults[normalizeDeskKey(key)] = d;
     if (key === "EUR_CPI" && d.proxy_rounded !== undefined) {
       const up = d.bias === "HOTTER", down = d.bias === "COOLER";
       const el = document.getElementById(p + "Bias");
@@ -6475,7 +6635,7 @@ def index():
       document.getElementById(p + "Tier").innerText = d.tier || "";
       document.getElementById(p + "Score").innerText = `Edge: ${d.surprise_delta >= 0 ? "+" : ""}${d.surprise_delta.toFixed(2)}%`;
       document.getElementById(p + "Summary").innerHTML = eurCpiLines(d);
-      document.getElementById(p + "Pairs").innerHTML = pairRows(d.pairs);
+      document.getElementById(p + "Pairs").innerHTML = pairRows(d.pairs, false, key);
       const px = document.getElementById("cd2_proxy");
       if (px) px.value = d.signal.indexOf("DO NOT TRADE") === 0 ? "DO NOT TRADE" : d.signal;
       return;
@@ -6491,7 +6651,7 @@ def index():
       const rowsJ = d.breakdown.map(b => `<tr><td>${esc(b.label)}</td><td>${sg(b.score)}</td><td>${Math.round(b.weight * 100)}%</td><td>${sg(b.contribution)}</td></tr>`).join("");
       document.getElementById(p + "Summary").innerHTML = esc(d.summary) +
         `<details style="margin-top:0.7rem;"><summary style="cursor:pointer; color:var(--gold); font-size:0.82rem;">Show score breakdown</summary><div style="overflow-x:auto;"><table style="margin-top:0.5rem;"><thead><tr><th>Indicator</th><th>Score</th><th>Weight</th><th>Contribution</th></tr></thead><tbody>${rowsJ}</tbody></table></div></details>`;
-      document.getElementById(p + "Pairs").innerHTML = pairRows(d.pairs);
+      document.getElementById(p + "Pairs").innerHTML = pairRows(d.pairs, false, key);
       return;
     }
     const up = d.bias === "HOTTER", down = d.bias === "COOLER";
@@ -6501,13 +6661,15 @@ def index():
     document.getElementById(p + "Tier").innerText = d.tier || "";
     document.getElementById(p + "Score").innerText = `Score: ${d.score > 0 ? "+" : ""}${d.score} | Gate: ±${d.buffer} | Conf: ${d.confidence}%`;
     document.getElementById(p + "Summary").innerText = d.summary;
-    document.getElementById(p + "Pairs").innerHTML = pairRows(d.pairs);
+    document.getElementById(p + "Pairs").innerHTML = pairRows(d.pairs, false, key);
   }
 
   async function calcGeneric(key) {
     const m = MODS[key];
-    const { ok, data } = await apiPost(m.api, { user_email: currentUser ? currentUser.email : "", ...genericPayload(key) });
+    const inputs = genericPayload(key);
+    const { ok, data } = await apiPost(m.api, { user_email: currentUser ? currentUser.email : "", ...inputs });
     if (!ok) { document.getElementById(m.prefix + "Summary").innerText = errText(data); return; }
+    rememberDeskResult(key, data, inputs);
     renderGeneric(key, data);
   }
 
@@ -6568,8 +6730,10 @@ def index():
     const lines = [];
     if (table) Array.from(table.rows).forEach(row => {
       const cells = Array.from(row.cells).map(cell => cell.innerText.trim());
+      const range = row.querySelector(".desk-edit-range");
+      const displayedRange = range ? range.value.trim() : cells[2];
       if (cells.length >= 3 && (cells[0].includes("/") || cells[0].includes("XAU")))
-        lines.push(`${cells[0]} — ${cells[1]} | ${cells[2]}`);
+        lines.push(`${cells[0]} — ${cells[1]} | ${displayedRange}`);
     });
     const base = location.origin;
     const message = [
@@ -6604,15 +6768,21 @@ def index():
       let result = {};
       if (released) {
         inputs = payloadForKey(key);
-        const calcApi = (key === "GBP_JOBS") ? MODS.GBP_JOBS_V3.api : m.api;
-        const calc = await apiPost(calcApi, { user_email: currentUser.email, ...inputs });
-        if (!calc.ok) { status.innerText = "Could not calculate: " + errText(calc.data); return; }
-        result = calc.data;
-        if (key === "USD_NFP") renderForecast("nfp", calc.data, true);
-        else if (key === "USD_CPI") renderForecast("cpi", calc.data, false);
-        else if (key === "USD_PPI") renderPPI(calc.data);
-        else if (key === "USD_FOMC") renderFOMC(calc.data);
-        else renderGeneric(key === "GBP_JOBS" ? "GBP_JOBS_V3" : key, calc.data);
+        const deskKey = normalizeDeskKey(key);
+        result = latestDeskResults[deskKey];
+        if (!result || !deskInputsMatch(deskKey, inputs)) {
+          const calcApi = (key === "GBP_JOBS") ? MODS.GBP_JOBS_V3.api : m.api;
+          const calc = await apiPost(calcApi, { user_email: currentUser.email, ...inputs });
+          if (!calc.ok) { status.innerText = "Could not calculate: " + errText(calc.data); return; }
+          result = calc.data;
+          rememberDeskResult(deskKey, result, inputs);
+          if (key === "USD_NFP") renderForecast("nfp", result, true);
+          else if (key === "USD_CPI") renderForecast("cpi", result, false);
+          else if (key === "USD_PPI") renderPPI(result);
+          else if (key === "USD_FOMC") renderFOMC(result);
+          else renderGeneric(deskKey, result);
+        }
+        result = syncDeskPairEdits(deskKey) || result;
       }
       const pub = await apiPost("/api/admin/publish-event", {
         event_id: key, currency: m.cur, title: m.title, release_utc: releaseUtc,
@@ -7463,10 +7633,16 @@ def index():
       <h2 style="justify-content:center; font-size:1.25rem;">${esc(FLAG[ev.currency] || "")} ${esc(ev.title)}</h2>
       ${spreadWarningHtml(ev)}
       <p style="font-size:1.6rem; margin:0.6rem 0;">🔒</p>
-      <p style="font-size:0.9rem; color:#d1d5db; margin-bottom:0.9rem;">The A&amp;M Research Desk projection and post-release decode for this event are unlocked per event. Your first event is free; after that each event is <strong>KSh ${esc(price)}</strong>, paid by M-Pesa.</p>
+      <p style="font-size:0.9rem; color:#d1d5db; margin-bottom:0.9rem;">The A&amp;M Research Desk projection and post-release decode for this event are unlocked per event. Your first event is free; after that, any funds collected via M-Pesa are a voluntary contribution toward website maintenance, server hosting, and data feed upkeep—not payment for financial advice or trading signals. Suggested contribution: <strong>KSh ${esc(price)}</strong>.</p>
       <label for="payphone_${esc(ev.event_id)}">M-Pesa phone number</label>
       <input type="tel" id="payphone_${esc(ev.event_id)}" value="${esc(savedPhone)}" autocomplete="tel" placeholder="0712345678" />
-      <button class="btn btn-publish" id="paybtn_${esc(ev.event_id)}" onclick="payForEvent('${esc(ev.event_id)}')">Pay KSh ${esc(price)} with M-Pesa</button>
+      <div class="terms-check" style="text-align:left;">
+        <input type="checkbox" id="payterms_${esc(ev.event_id)}" required />
+        <div><label for="payterms_${esc(ev.event_id)}" style="color:var(--text); font-size:inherit; margin:0;">I confirm this KSh ${esc(price)} payment is a contribution to website maintenance and I accept the Educational-Only &amp; Risk Disclaimer Terms.</label>
+          <button type="button" class="terms-link" onclick="openTerms()">View terms</button>
+        </div>
+      </div>
+      <button class="btn btn-publish" id="paybtn_${esc(ev.event_id)}" onclick="payForEvent('${esc(ev.event_id)}')">Contribute KSh ${esc(price)} with M-Pesa</button>
       <button class="btn-outline" style="width:100%; margin-top:0.6rem;" onclick="payCheck('${esc(ev.event_id)}')">I've already paid — check again</button>
       <div class="payment-steps" id="paysteps_${esc(ev.event_id)}">
         <span class="payment-step" data-step="1">1. STK Sent</span>
@@ -7492,11 +7668,15 @@ def index():
     const button = document.getElementById("paybtn_" + id);
     const phone = document.getElementById("payphone_" + id).value.trim();
     if (!phone) { msg.innerText = "Enter the phone number registered with M-Pesa."; return; }
+    if (!document.getElementById("payterms_" + id).checked) {
+      msg.innerText = "Please accept the contribution and risk terms before continuing.";
+      return;
+    }
     button.disabled = true;
     try {
       msg.innerText = "Starting your payment...";
       setPayProgress(id, 0);
-      const { ok, data } = await apiPost("/api/pay/start", { event_id: id, phone });
+      const { ok, data } = await apiPost("/api/pay/start", { event_id: id, phone, accepted_terms: true });
       if (!ok) { msg.innerText = errText(data); setPayProgress(id, 0); button.disabled = false; return; }
       if (data.already) {
         safeStorageSet("am_mpesa_phone", phone);
