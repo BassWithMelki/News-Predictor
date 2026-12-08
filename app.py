@@ -4376,7 +4376,7 @@ def pay_start(req: PayStartReq, request: Request, user: str = Depends(current_us
     if req.accepted_terms is not True:
         raise HTTPException(
             status_code=400,
-            detail="You must accept the contribution and risk terms before starting an M-Pesa payment.",
+            detail="You must accept the Terms & Conditions and risk disclaimer before unlocking this event.",
         )
     limiter.check(f"pay-start:{user}", 10, 600)
     if not _payhero_configured():
@@ -8016,16 +8016,16 @@ def index():
       <h2 style="justify-content:center; font-size:1.25rem;">${esc(FLAG[ev.currency] || "")} ${esc(ev.title)}</h2>
       ${spreadWarningHtml(ev)}
       <p style="font-size:1.6rem; margin:0.6rem 0;">🔒</p>
-      <p style="font-size:0.9rem; color:#d1d5db; margin-bottom:0.9rem;">The A&amp;M Research Desk projection and post-release decode for this event are unlocked per event. Your first event is free; after that, any funds collected via M-Pesa are a voluntary contribution toward website maintenance, server hosting, and data feed upkeep—not payment for financial advice or trading signals. Suggested contribution: <strong>KSh ${esc(price)}</strong>.</p>
+      <p style="font-size:0.9rem; color:#d1d5db; margin-bottom:0.9rem;">Unlock this event's A&amp;M Research Desk projection and post-release decode for <strong>KSh ${esc(price)}</strong> via M-Pesa. Your first event is free. This is an educational-only service and does not provide financial advice or trading signals.</p>
       <label for="payphone_${esc(ev.event_id)}">M-Pesa phone number</label>
       <input type="tel" id="payphone_${esc(ev.event_id)}" value="${esc(savedPhone)}" autocomplete="tel" placeholder="0712345678" />
       <div class="terms-check" style="text-align:left;">
         <input type="checkbox" id="payterms_${esc(ev.event_id)}" required />
-        <div><label for="payterms_${esc(ev.event_id)}" style="color:var(--text); font-size:inherit; margin:0;">I confirm this KSh ${esc(price)} payment is a contribution to website maintenance and I accept the Educational-Only &amp; Risk Disclaimer Terms.</label>
+        <div><label for="payterms_${esc(ev.event_id)}" style="color:var(--text); font-size:inherit; margin:0;">I agree to unlock access to this event for KSh ${esc(price)} and accept the Terms &amp; Conditions and Educational-Only Risk Disclaimer.</label>
           <button type="button" class="terms-link" onclick="openTerms()">View terms</button>
         </div>
       </div>
-      <button class="btn btn-publish" id="paybtn_${esc(ev.event_id)}" onclick="payForEvent('${esc(ev.event_id)}')">Contribute KSh ${esc(price)} with M-Pesa</button>
+      <button class="btn btn-publish" id="paybtn_${esc(ev.event_id)}" onclick="payForEvent('${esc(ev.event_id)}')">Unlock Event — KSh ${esc(price)} (M-Pesa)</button>
       <button class="btn-outline" style="width:100%; margin-top:0.6rem;" onclick="payCheck('${esc(ev.event_id)}')">I've already paid — check again</button>
       <div class="payment-steps" id="paysteps_${esc(ev.event_id)}">
         <span class="payment-step" data-step="1">1. STK Sent</span>
@@ -8052,7 +8052,7 @@ def index():
     const phone = document.getElementById("payphone_" + id).value.trim();
     if (!phone) { msg.innerText = "Enter the phone number registered with M-Pesa."; return; }
     if (!document.getElementById("payterms_" + id).checked) {
-      msg.innerText = "Please accept the contribution and risk terms before continuing.";
+      msg.innerText = "Please accept the Terms & Conditions  before unlocking this event.";
       return;
     }
     button.disabled = true;
