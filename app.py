@@ -16,7 +16,7 @@ from html import unescape
 from concurrent.futures import ThreadPoolExecutor
 from typing import Optional
 from collections import defaultdict, deque
-from datetime import datetime, timedelta, timezone
+from datetime import datetime, timezone
 import requests
 from fastapi import FastAPI, HTTPException, Depends, Request, Response
 from fastapi.responses import HTMLResponse
@@ -52,7 +52,6 @@ app = FastAPI(
 ADMIN_EMAIL = os.getenv("ADMIN_EMAIL", "admin@amgroup.com").strip().lower()
 FRED_API_KEY = os.getenv("FRED_API_KEY", "").strip()
 TWELVE_DATA_API_KEY = os.getenv("TWELVE_DATA_API_KEY", "").strip()
-FINNHUB_API_KEY = os.getenv("FINNHUB_API_KEY", "").strip()
 RAW_DB_URL = os.getenv("DATABASE_URL", "").strip()
 REQUIRE_POSTGRES = os.getenv("REQUIRE_POSTGRES", "1" if os.getenv("RENDER") else "0").strip() == "1"
 DB_POOL_MAX = max(_env_int("DB_POOL_MAX", 5), 1)
@@ -844,162 +843,145 @@ def _fetch_twelve_data_atr(symbol="EUR/USD"):
         "pre_drift_2h_pips": drift_pips,
     }
 
-def _fetch_finnhub_calendar_surprises():
-    today = datetime.now(timezone.utc).date()
-    response = requests.get(
-        "https://finnhub.io/api/v1/calendar/economic",
-        params={
-            "from": (today - timedelta(days=7)).isoformat(),
-            "to": today.isoformat(),
-            "token": FINNHUB_API_KEY,
-        },
-        timeout=4,
-    )
-    response.raise_for_status()
-    payload = response.json()
-    if not isinstance(payload, dict) or "error" in payload:
-        raise ValueError("Finnhub returned an invalid economic calendar")
-    items = payload.get("economicCalendar", [])
-    if not isinstance(items, list):
-        raise ValueError("Finnhub returned an invalid economic calendar")
-    surprises = []
-    for item in items:
-        try:
-            actual = float(item["actual"])
-            estimate = float(item["estimate"])
-        except (KeyError, TypeError, ValueError):
-            continue
-        if not math.isfinite(actual) or not math.isfinite(estimate):
-            continue
-        surprises.append({
-            "date": item.get("time", ""),
-            "country": item.get("country", ""),
-            "event": item.get("event", ""),
-            "impact": item.get("impact"),
-            "actual": actual,
-            "estimate": estimate,
-            "previous": item.get("prev"),
-            "unit": item.get("unit", ""),
-            "surprise": round(actual - estimate, 4),
-        })
-    return sorted(surprises, key=lambda event: event["date"], reverse=True)[:20]
+def _fetch_ff_calendar():
+    items = []
+    for url in (
+        "https://nfs.faireconomy.media/ff_calendar_thisweek.json",
+        "https://nfs.faireconomy.media/ff_calendar_nextweek.json",
+    ):
+        response = requests.get(url, headers={"User-Agent": "Mozilla/5.0"}, timeout=6)
+        response.raise_for_status()
+        payload = response.json()
+        if not isinstance(payload, list):
+            raise ValueError("Forex Factory returned an invalid calendar list")
+        items.extend(item for item in payload if isinstance(item, dict))
+    return items
 
-_UPCOMING_CALENDAR_CACHE = {"expires_at": 0.0, "events": []}
-_UPCOMING_CALENDAR_CACHE_LOCK = threading.Lock()
-_UPCOMING_CALENDAR_TTL_SECONDS = 900
-_FINNHUB_UPCOMING_RULES = (
-    ("USD_NFP", {"us", "united states"}, ("nonfarm payroll", "non-farm payroll", "non farm payroll", "nonfarm employment"), ("adp", "private")),
-    ("USD_CPI", {"us", "united states"}, ("consumer price index", "cpi"), ("core", "ppi", "producer", "yoy", "year-over-year")),
-    ("USD_PPI", {"us", "united states"}, ("producer price index", "ppi"), ("yoy", "year-over-year")),
-    ("USD_FOMC", {"us", "united states"}, ("federal funds rate", "fed interest rate decision", "fomc rate", "interest rate decision"), ("minutes",)),
-    ("USD_PCE", {"us", "united states"}, ("personal consumption expenditures", "core pce", "pce price"), ("income", "spending")),
-    ("USD_ISM_SRV", {"us", "united states"}, ("ism services", "services pmi", "non-manufacturing pmi"), ("s&p", "flash")),
-    ("GBP_CPI", {"gb", "uk", "united kingdom"}, ("consumer price index", "cpi"), ("ppi", "producer")),
-    ("GBP_JOBS", {"gb", "uk", "united kingdom"}, ("employment change", "claimant count", "unemployment rate", "earnings", "payroll"), ()),
-    ("EUR_CPI", {"eu", "ez", "euro area", "eurozone"}, ("consumer price index", "hicp", "cpi"), ("core", "producer")),
-    ("EUR_PMI", {"eu", "ez", "euro area", "eurozone"}, ("pmi", "purchasing managers"), ()),
-    ("EUR_ECB", {"eu", "ez", "euro area", "eurozone"}, ("ecb", "european central bank", "interest rate decision"), ("survey",)),
-    ("EUR_DE_CPI", {"de", "germany"}, ("consumer price index", "cpi", "hicp"), ("core", "producer")),
-    ("EUR_ZEW", {"de", "germany"}, ("zew",), ()),
-    ("CAD_BOC", {"ca", "canada"}, ("bank of canada", "boc", "interest rate decision"), ("survey",)),
-    ("CAD_CPI", {"ca", "canada"}, ("consumer price index", "cpi"), ("core", "producer")),
-    ("CAD_JOBS", {"ca", "canada"}, ("employment change", "employment", "unemployment rate"), ("adp",)),
-    ("CAD_RETAIL", {"ca", "canada"}, ("retail sales",), ()),
-    ("AUD_RBA", {"au", "australia"}, ("reserve bank of australia", "rba", "interest rate decision"), ("survey",)),
-    ("AUD_CPI", {"au", "australia"}, ("consumer price index", "cpi"), ("core", "producer")),
-    ("AUD_JOBS", {"au", "australia"}, ("employment change", "employment", "unemployment rate"), ("adp",)),
-    ("AUD_RETAIL", {"au", "australia"}, ("retail sales",), ()),
-    ("AUD_CHINA_PMI", {"cn", "china"}, ("pmi", "purchasing managers"), ()),
+
+_FF_EVENT_RULES = (
+    ("USD_NFP", "USD", ("Non-Farm Employment Change", "Nonfarm Payrolls")),
+    ("USD_CPI", "USD", ("CPI m/m",)),
+    ("USD_PPI", "USD", ("PPI m/m",)),
+    ("USD_FOMC", "USD", ("Federal Funds Rate", "FOMC Statement")),
+    ("USD_PCE", "USD", ("Core PCE Price Index m/m",)),
+    ("USD_ISM_SRV", "USD", ("ISM Services PMI",)),
+    ("GBP_CPI", "GBP", ("CPI y/y",)),
+    ("GBP_JOBS", "GBP", ("Claimant Count Change", "Average Earnings Index")),
+    ("EUR_CPI", "EUR", ("CPI Flash Estimate y/y", "Core CPI Flash Estimate y/y")),
+    ("EUR_PMI", "EUR", ("German Flash Manufacturing PMI", "Eurozone Flash Composite PMI", "French Flash Services PMI")),
+    ("EUR_ECB", "EUR", ("Main Refinancing Rate", "Monetary Policy Statement")),
+    ("EUR_DE_CPI", "EUR", ("German Prelim CPI m/m",)),
+    ("EUR_ZEW", "EUR", ("German ZEW Economic Sentiment",)),
+    ("CAD_BOC", "CAD", ("Overnight Rate", "BOC Rate Statement")),
+    ("CAD_CPI", "CAD", ("CPI m/m", "Median CPI y/y", "Trimmed CPI y/y")),
+    ("CAD_JOBS", "CAD", ("Employment Change",)),
+    ("CAD_RETAIL", "CAD", ("Retail Sales m/m", "Core Retail Sales m/m")),
+    ("AUD_RBA", "AUD", ("Cash Rate", "RBA Rate Statement")),
+    ("AUD_CPI", "AUD", ("CPI y/y", "CPI q/q", "Trimmed Mean CPI")),
+    ("AUD_JOBS", "AUD", ("Employment Change",)),
+    ("AUD_RETAIL", "AUD", ("Retail Sales m/m",)),
+    ("AUD_CHINA_PMI", "CNY", ("Manufacturing PMI", "Caixin Manufacturing PMI")),
 )
+_FF_COUNTRY_NAMES = {
+    "USD": "us", "GBP": "gb", "EUR": "eu", "CAD": "ca", "AUD": "au", "CNY": "cn",
+}
 
-def _finnhub_release_utc(value):
+
+def _ff_number(value):
+    if value is None or isinstance(value, bool):
+        return None
+    if isinstance(value, (int, float)):
+        number = float(value)
+    else:
+        text = str(value).strip().replace(",", "")
+        text = re.sub(r"[%KMB]\s*$", "", text, flags=re.IGNORECASE).strip()
+        if not text:
+            return None
+        try:
+            number = float(text)
+        except ValueError:
+            return None
+    return number if math.isfinite(number) else None
+
+
+def _ff_release_datetime(value):
     text = str(value or "").strip()
     if not text:
         return None
     try:
         parsed = datetime.fromisoformat(text.replace("Z", "+00:00"))
     except ValueError:
-        for fmt in ("%Y-%m-%d %H:%M:%S", "%Y-%m-%d %H:%M", "%Y-%m-%d"):
-            try:
-                parsed = datetime.strptime(text, fmt)
-                break
-            except ValueError:
-                parsed = None
-        if parsed is None:
-            return None
+        return None
     if parsed.tzinfo is None:
         parsed = parsed.replace(tzinfo=timezone.utc)
-    return parsed.astimezone(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+    return parsed.astimezone(timezone.utc)
 
-def _map_finnhub_upcoming_event(item):
-    country = str(item.get("country", "")).strip().lower()
-    title = str(item.get("event", "")).strip().lower()
-    for event_id, countries, include_terms, exclude_terms in _FINNHUB_UPCOMING_RULES:
-        if country not in countries:
-            continue
-        if not any(term in title for term in include_terms):
-            continue
-        if any(term in title for term in exclude_terms):
-            continue
-        return event_id
+
+def _map_ff_event(item):
+    country = str(item.get("country", "")).strip().upper()
+    title = str(item.get("title", "")).strip().casefold()
+    for event_id, currency, keywords in _FF_EVENT_RULES:
+        if country == currency and any(keyword.casefold() in title for keyword in keywords):
+            return event_id
     return None
 
-def _fetch_finnhub_upcoming_calendar():
-    if not FINNHUB_API_KEY:
-        raise HTTPException(status_code=503, detail="Finnhub calendar is not configured.")
+
+def _fetch_ff_calendar_surprises():
+    items = _cached_autofetch_provider("forex_factory_calendar", _fetch_ff_calendar)
+    if not isinstance(items, list):
+        return {"upcoming_events": {}, "calendar_surprises": []}
+
     now = datetime.now(timezone.utc)
-    with _UPCOMING_CALENDAR_CACHE_LOCK:
-        if time.time() < _UPCOMING_CALENDAR_CACHE["expires_at"]:
-            return list(_UPCOMING_CALENDAR_CACHE["events"])
-    today = now.date()
-    try:
-        response = requests.get(
-            "https://finnhub.io/api/v1/calendar/economic",
-            params={
-                "from": today.isoformat(),
-                "to": (today + timedelta(days=14)).isoformat(),
-                "token": FINNHUB_API_KEY,
-            },
-            timeout=8,
-        )
-        response.raise_for_status()
-        payload = response.json()
-    except (requests.RequestException, ValueError) as e:
-        log.warning("Finnhub upcoming calendar unavailable: %s", _first_line(e))
-        raise HTTPException(status_code=502, detail="Could not load the Finnhub economic calendar.")
-    if not isinstance(payload, dict) or "error" in payload or not isinstance(payload.get("economicCalendar"), list):
-        log.warning("Finnhub returned an invalid upcoming economic calendar.")
-        raise HTTPException(status_code=502, detail="Finnhub returned an invalid economic calendar.")
-    events = []
-    for item in payload["economicCalendar"]:
+    upcoming_events = {}
+    completed_events = []
+    for item in items:
         if not isinstance(item, dict):
             continue
-        event_id = _map_finnhub_upcoming_event(item)
-        release_utc = _finnhub_release_utc(item.get("time"))
-        if not event_id or not release_utc or release_utc < now.strftime("%Y-%m-%dT%H:%M:%SZ"):
+        release = _ff_release_datetime(item.get("date"))
+        if release is None:
             continue
-        estimate = item.get("estimate")
-        try:
-            estimate = float(estimate) if estimate not in (None, "") else None
-            if estimate is not None and not math.isfinite(estimate):
-                estimate = None
-        except (TypeError, ValueError):
-            estimate = None
-        events.append({
-            "event_id": event_id,
-            "release_utc": release_utc,
-            "estimate": estimate,
-            "event": str(item.get("event", "")),
-        })
-    events.sort(key=lambda event: (event["release_utc"], event["event_id"]))
-    with _UPCOMING_CALENDAR_CACHE_LOCK:
-        _UPCOMING_CALENDAR_CACHE["events"] = events
-        _UPCOMING_CALENDAR_CACHE["expires_at"] = time.time() + _UPCOMING_CALENDAR_TTL_SECONDS
-    return list(events)
+        event_id = _map_ff_event(item)
+        title = str(item.get("title", "")).strip()
+        currency = str(item.get("country", "")).strip().upper()
+        forecast = _ff_number(item.get("forecast"))
+        actual = _ff_number(item.get("actual"))
+        previous = _ff_number(item.get("previous"))
+        if event_id and release > now:
+            current = upcoming_events.get(event_id)
+            if current is None or release < current["_release"]:
+                upcoming_events[event_id] = {
+                    "event_id": event_id,
+                    "currency": event_id.split("_", 1)[0],
+                    "title": title,
+                    "release_utc": release.strftime("%Y-%m-%dT%H:%M:%SZ"),
+                    "forecast": forecast,
+                    "previous": previous,
+                    "actual": actual,
+                    "_release": release,
+                }
+        if release <= now and actual is not None and forecast is not None:
+            completed_events.append({
+                "event_id": event_id,
+                "currency": currency,
+                "date": release.strftime("%Y-%m-%dT%H:%M:%SZ"),
+                "country": _FF_COUNTRY_NAMES.get(currency, currency.lower()),
+                "event": title,
+                "actual": actual,
+                "forecast": forecast,
+                "estimate": forecast,
+                "previous": previous,
+                "surprise": round(actual - forecast, 4),
+            })
+
+    for event in upcoming_events.values():
+        event.pop("_release", None)
+    completed_events.sort(key=lambda event: event["date"], reverse=True)
+    return {"upcoming_events": upcoming_events, "calendar_surprises": completed_events}
 
 @app.get("/api/admin/upcoming-calendar")
 def upcoming_calendar(admin: str = Depends(require_admin)):
-    return {"events": _fetch_finnhub_upcoming_calendar()}
+    calendar = _fetch_ff_calendar_surprises()
+    return {"events": list(calendar["upcoming_events"].values())}
 
 def _fetch_yahoo_pct_change(symbol: str, trading_days: int) -> float:
     response = requests.get(
@@ -1166,7 +1148,7 @@ def _calendar_autofetch_inputs(calendar, icsa_delta):
             except (KeyError, TypeError, ValueError):
                 pass
     nfp = _calendar_match_item(
-        calendar, {"us", "united states"}, ("nonfarm payroll", "non-farm payroll"),
+        calendar, {"us", "united states"}, ("nonfarm payroll", "non-farm payroll", "non-farm employment change"),
         ("adp", "private", "unemployment"),
     )
     if nfp:
@@ -1180,7 +1162,7 @@ def _calendar_autofetch_inputs(calendar, icsa_delta):
         calendar, {"us", "united states"}, ("cpi", "consumer price"),
         ("core", "yoy", "year-over-year", "ppi", "producer"),
     )
-    if cpi and any(term in str(cpi.get("event", "")).lower() for term in ("mom", "month-over-month", "month over month")):
+    if cpi and any(term in str(cpi.get("event", "")).lower() for term in ("mom", "m/m", "month-over-month", "month over month")):
         try:
             estimate = float(cpi["estimate"])
             if math.isfinite(estimate):
@@ -1191,7 +1173,7 @@ def _calendar_autofetch_inputs(calendar, icsa_delta):
         calendar, {"us", "united states"}, ("ppi", "producer price"),
         ("yoy", "year-over-year"),
     )
-    if ppi and any(term in str(ppi.get("event", "")).lower() for term in ("mom", "month-over-month", "month over month")):
+    if ppi and any(term in str(ppi.get("event", "")).lower() for term in ("mom", "m/m", "month-over-month", "month over month")):
         try:
             estimate = float(ppi["estimate"])
             if math.isfinite(estimate):
@@ -1206,6 +1188,19 @@ def _calendar_autofetch_inputs(calendar, icsa_delta):
                 inputs["fomc_cpi"] = round(surprise, 4)
         except (KeyError, TypeError, ValueError):
             pass
+    consensus_targets = {
+        "USD_NFP": "nfp_cons",
+        "USD_CPI": "cpi_cons",
+        "USD_PPI": "ppi_cons",
+        "GBP_CPI": "gbpcpi_uk_cpi_consensus",
+        "EUR_CPI": "eurcpi_eur_cpi_consensus",
+        "EUR_PMI": "eurpmi_eur_comp_pmi_consensus",
+    }
+    for item in calendar:
+        target = consensus_targets.get(item.get("event_id"))
+        estimate = item.get("estimate")
+        if target and target not in inputs and isinstance(estimate, (int, float)) and math.isfinite(estimate):
+            inputs[target] = float(estimate)
     return inputs
 
 @app.get("/api/autofetch")
@@ -1234,6 +1229,7 @@ def autofetch_data(request: Request, user: str = Depends(require_admin)):
 
     atr_data = None
     calendar_surprises = []
+    upcoming_events = {}
     market_series = {}
     provider_futures = {}
     with ThreadPoolExecutor(max_workers=8) as executor:
@@ -1245,10 +1241,7 @@ def autofetch_data(request: Request, user: str = Depends(require_admin)):
                 _cached_autofetch_provider, f"twelve_data_atr:{primary_pair}",
                 lambda: _fetch_twelve_data_atr(primary_pair)
             )
-        if FINNHUB_API_KEY:
-            provider_futures["calendar"] = executor.submit(
-                _cached_autofetch_provider, "finnhub_calendar", _fetch_finnhub_calendar_surprises
-            )
+        provider_futures["calendar"] = executor.submit(_fetch_ff_calendar_surprises)
         for key, symbol, days in (
             ("dax", "^GDAXI", 15), ("eurusd", "EURUSD=X", 22), ("wti", "CL=F", 5), ("iron", "TIO=F", 5)
         ):
@@ -1259,7 +1252,9 @@ def autofetch_data(request: Request, user: str = Depends(require_admin)):
         if "atr" in provider_futures:
             atr_data = provider_futures["atr"].result()
         if "calendar" in provider_futures:
-            calendar_surprises = provider_futures["calendar"].result() or []
+            calendar_data = provider_futures["calendar"].result() or {}
+            calendar_surprises = calendar_data.get("calendar_surprises", [])
+            upcoming_events = calendar_data.get("upcoming_events", {})
         cleveland_data = provider_futures["cleveland_pce"].result()
         for key in ("dax", "eurusd", "wti", "iron"):
             market_series[key] = provider_futures[key].result()
@@ -1281,7 +1276,7 @@ def autofetch_data(request: Request, user: str = Depends(require_admin)):
         "Cleveland Fed": "succeeded" if cleveland_data is not None else "returned empty",
         "Yahoo Finance": "succeeded" if any(value is not None for value in market_series.values()) else "returned empty",
         "Twelve Data": "succeeded" if atr_data is not None else "returned empty",
-        "Finnhub": "succeeded" if calendar_surprises else "returned empty",
+        "Forex Factory": "succeeded" if upcoming_events or calendar_surprises else "returned empty",
     }
     return {
         "source": source_note,
@@ -1301,7 +1296,9 @@ def autofetch_data(request: Request, user: str = Depends(require_admin)):
             "wti_5d_pct": market_series["wti"], "iron_ore_5d_pct": market_series["iron"],
         },
         "auto_inputs": auto_inputs,
-        "calendar": {"finnhub_surprises": calendar_surprises},
+        "upcoming_events": upcoming_events,
+        "calendar_surprises": calendar_surprises,
+        "calendar": {"forex_factory_surprises": calendar_surprises},
     }
 
 @app.post("/api/predict-nfp")
@@ -2955,6 +2952,74 @@ def _write_events(conn, cur, events: dict):
         )
     else:
         cur.execute("INSERT OR REPLACE INTO site_settings (setting_key, setting_value) VALUES (?, ?)", (EVENTS_KEY, text))
+
+
+class AutoScheduleUpcomingReq(BaseModel):
+    events: list
+
+
+@app.post("/api/admin/auto-schedule-upcoming")
+def auto_schedule_upcoming(req: AutoScheduleUpcomingReq, admin: str = Depends(require_admin)):
+    now = datetime.now(timezone.utc)
+    scheduled_ids = []
+    with _EVENTS_LOCK:
+        conn = get_db_conn()
+        cur = conn.cursor()
+        try:
+            events = _read_events(cur, ph_for(conn))
+            for item in req.events:
+                if not isinstance(item, dict):
+                    raise HTTPException(status_code=422, detail="Each event must be an object.")
+                event_id = str(item.get("event_id", "")).strip()
+                currency = str(item.get("currency", "")).strip().upper()
+                if not EVENT_ID_RE.match(event_id) or currency not in EVENT_MODULES:
+                    raise HTTPException(status_code=422, detail="Each event must have a valid event_id and currency.")
+                module = _event_module(event_id, currency)
+                try:
+                    release = _parse_release(item.get("release_utc", ""))
+                except HTTPException:
+                    raise
+                if release <= now:
+                    continue
+                existing = events.get(event_id)
+                if isinstance(existing, dict) and (
+                    existing.get("released") is True or existing.get("decoded")
+                ):
+                    continue
+                if event_id not in events and len(events) >= MAX_EVENTS:
+                    raise HTTPException(status_code=409, detail="The queue already holds the maximum number of events. Remove one first.")
+                title = str(item.get("title") or "").strip() or event_id
+                if len(title) > 120:
+                    raise HTTPException(status_code=422, detail="Each event title must be 120 characters or fewer.")
+                events[event_id] = {
+                    "event_id": event_id,
+                    "currency": currency,
+                    "module": module,
+                    "title": title,
+                    "release_utc": release.strftime("%Y-%m-%dT%H:%M:%SZ"),
+                    "active": True,
+                    "released": False,
+                    "inputs": {},
+                    "result": {},
+                    "updated_at": _utc_iso(),
+                }
+                if event_id not in scheduled_ids:
+                    scheduled_ids.append(event_id)
+            if scheduled_ids:
+                _write_events(conn, cur, events)
+            conn.commit()
+        except HTTPException:
+            conn.rollback()
+            raise
+        except Exception as e:
+            conn.rollback()
+            log.exception("Auto-scheduling upcoming events failed")
+            raise HTTPException(status_code=500, detail=f"Could not auto-schedule upcoming events: {_first_line(e)}")
+        finally:
+            cur.close()
+            conn.close()
+    return {"status": "ok", "scheduled_count": len(scheduled_ids), "scheduled_ids": scheduled_ids}
+
 
 @app.post("/api/admin/publish-event")
 def publish_event(req: PublishEventReq, admin: str = Depends(require_admin)):
@@ -5878,6 +5943,16 @@ def index():
       const res = await fetch(`/api/autofetch?primary_pair=${encodeURIComponent(primaryPair)}`, { signal: controller.signal });
       if (!res.ok) throw new Error("Server error");
       const data = await res.json();
+      const upcomingEvents = Object.values(data.upcoming_events || {});
+      upcomingEvents.forEach(event => {
+        if (!event || !event.event_id) return;
+        const release = new Date(event.release_utc);
+        const releaseInput = document.getElementById(`rel_${event.event_id}`);
+        if (releaseInput && !Number.isNaN(release.getTime())) {
+          releaseInput.value = new Date(release.getTime() - release.getTimezoneOffset() * 60000)
+            .toISOString().slice(0, 16);
+        }
+      });
       if (data.nfp.icsa_change_k !== null && data.nfp.icsa_change_k !== undefined)
         document.getElementById("nfp_icsa").value = data.nfp.icsa_change_k;
       if (data.nfp.ccsa_change_k !== null && data.nfp.ccsa_change_k !== undefined)
@@ -5901,7 +5976,10 @@ def index():
       const autoInputs = data.auto_inputs || {};
       [
         ["nfp_adp", "nfp_adp"], ["nfp_adp_c", "nfp_adp_c"], ["nfp_cons", "nfp_cons"],
-        ["cpi_cons", "cpi_cons"], ["ppi_cons", "ppi_cons"], ["fomc_cpi", "fomc_cpi"]
+        ["cpi_cons", "cpi_cons"], ["ppi_cons", "ppi_cons"], ["fomc_cpi", "fomc_cpi"],
+        ["gbpcpi_uk_cpi_consensus", "gbpcpi_uk_cpi_consensus"],
+        ["eurcpi_eur_cpi_consensus", "eurcpi_eur_cpi_consensus"],
+        ["eurpmi_eur_comp_pmi_consensus", "eurpmi_eur_comp_pmi_consensus"]
       ].forEach(([field, inputId]) => {
         const input = document.getElementById(inputId);
         const value = autoInputs[field];
@@ -5924,6 +6002,31 @@ def index():
           } else if (badge) badge.innerText = "Manual";
         });
       });
+      const consensusInputIds = {
+        USD_NFP: "nfp_cons",
+        USD_CPI: "cpi_cons",
+        USD_PPI: "ppi_cons",
+        USD_PCE: "pce_cons",
+        GBP_CPI: "gbpcpi_uk_cpi_consensus",
+        EUR_CPI: "eurcpi_eur_cpi_consensus",
+        EUR_PMI: "eurpmi_eur_comp_pmi_consensus"
+      };
+      upcomingEvents.forEach(event => {
+        if (!event || event.forecast === null || event.forecast === undefined ||
+            !Number.isFinite(Number(event.forecast))) return;
+        const targets = [];
+        if (consensusInputIds[event.event_id]) targets.push(consensusInputIds[event.event_id]);
+        const mod = MODS[event.event_id];
+        if (mod && Array.isArray(mod.fields)) {
+          mod.fields.forEach(field => {
+            if (/consensus/i.test(field[0])) targets.push(`${mod.prefix}_${field[0]}`);
+          });
+        }
+        targets.forEach(id => {
+          const input = document.getElementById(id);
+          if (input) input.value = event.forecast;
+        });
+      });
       const market = data.market_data && data.market_data.primary_pair;
       if (market && activeMod) {
         for (const [fieldKey, value] of [["atr_14", market.atr_14_pips], ["pre_drift_2h", market.pre_drift_2h_pips]]) {
@@ -5935,10 +6038,29 @@ def index():
           }
         }
       }
+      let scheduleData;
+      try {
+        const scheduleRes = await fetch("/api/admin/auto-schedule-upcoming", {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({ events: upcomingEvents })
+        });
+        if (!scheduleRes.ok) {
+          const errorData = await scheduleRes.json().catch(() => ({}));
+          throw new Error(errText(errorData));
+        }
+        scheduleData = await scheduleRes.json();
+      } catch (scheduleError) {
+        await loadQueue();
+        await saveAdminDraftsNow();
+        throw new Error(`Data fetched, but countdown scheduling failed: ${scheduleError.message || "unknown error"}`);
+      }
+      await loadQueue();
       await saveAdminDraftsNow();
       const providerSummary = Object.entries(data.provider_status || {})
         .map(([provider, result]) => `${provider}: ${result}`).join(" | ");
-      status.innerText = `✅ Updated from: ${data.source}${providerSummary ? ` | ${providerSummary}` : ""}`;
+      status.innerText = `✅ Updated data & auto-scheduled ${scheduleData.scheduled_count || 0} upcoming countdown(s)` +
+        `${providerSummary ? ` | ${providerSummary}` : ""}`;
       if (loadedTab[activeKey]) {
         if (activeKey === "USD_NFP") await calcNFP();
         else if (activeKey === "USD_CPI") await calcCPI();
@@ -7041,17 +7163,17 @@ def index():
       const eventId = key === "GBP_JOBS_V3" ? "GBP_JOBS" : key;
       const upcoming = (data.events || []).find(event => event.event_id === eventId);
       if (!upcoming) {
-        if (status) status.innerText = `No upcoming Finnhub release found for ${eventId} in the next 14 days.`;
+        if (status) status.innerText = `No upcoming Forex Factory release found for ${eventId} in the next two weeks.`;
         return;
       }
       const release = new Date(upcoming.release_utc);
-      if (Number.isNaN(release.getTime())) throw new Error("Finnhub returned an invalid release time.");
+      if (Number.isNaN(release.getTime())) throw new Error("Forex Factory returned an invalid release time.");
       const localValue = new Date(release.getTime() - release.getTimezoneOffset() * 60000)
         .toISOString().slice(0, 16);
       const input = document.getElementById("rel_" + key);
       if (!input) throw new Error("The release date field is not available.");
       input.value = localValue;
-      if (status) status.innerText = `✅ Filled from Finnhub: ${upcoming.event} (${release.toLocaleString()}).`;
+      if (status) status.innerText = `✅ Filled from Forex Factory: ${upcoming.title} (${release.toLocaleString()}).`;
     } catch (err) {
       if (status) status.innerText = `⚠️ Could not auto-fill release date: ${err.message || "unknown error"}.`;
     }
