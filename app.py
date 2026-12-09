@@ -12,6 +12,7 @@ import logging
 import csv
 import io
 import threading
+import xml.etree.ElementTree as ET
 from html import unescape
 from concurrent.futures import ThreadPoolExecutor
 from typing import Optional
@@ -844,17 +845,36 @@ def _fetch_twelve_data_atr(symbol="EUR/USD"):
     }
 
 def _fetch_ff_calendar():
-    items = []
-    for url in (
-        "https://nfs.faireconomy.media/ff_calendar_thisweek.json",
-        "https://nfs.faireconomy.media/ff_calendar_nextweek.json",
-    ):
-        response = requests.get(url, headers={"User-Agent": "Mozilla/5.0"}, timeout=6)
+    try:
+        response = requests.get(
+            "https://www.myfxbook.com/calendar_statement.xml",
+            headers={"User-Agent": "Mozilla/5.0"},
+            timeout=8,
+        )
         response.raise_for_status()
-        payload = response.json()
-        if not isinstance(payload, list):
-            raise ValueError("Forex Factory returned an invalid calendar list")
-        items.extend(item for item in payload if isinstance(item, dict))
+    except requests.RequestException as e:
+        status_code = e.response.status_code if e.response is not None else "unavailable"
+        log.warning("Myfxbook calendar request failed (HTTP status %s): %s", status_code, _first_line(e))
+        raise
+
+    try:
+        root = ET.fromstring(response.content)
+    except ET.ParseError as e:
+        raise ValueError("Myfxbook returned invalid calendar XML") from e
+
+    items = []
+    for event in root.findall(".//event"):
+        release = _ff_release_datetime(event.findtext("date"))
+        if release is None:
+            continue
+        items.append({
+            "title": (event.findtext("title") or "").strip(),
+            "country": (event.findtext("country") or "").strip(),
+            "date": release.strftime("%Y-%m-%dT%H:%M:%SZ"),
+            "forecast": _ff_number(event.findtext("consensus")),
+            "previous": _ff_number(event.findtext("previous")),
+            "actual": _ff_number(event.findtext("actual")),
+        })
     return items
 
 
