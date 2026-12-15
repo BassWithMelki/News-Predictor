@@ -1263,7 +1263,8 @@ def autofetch_data(request: Request, user: str = Depends(require_admin)):
             )
         provider_futures["calendar"] = executor.submit(_fetch_ff_calendar_surprises)
         for key, symbol, days in (
-            ("dax", "^GDAXI", 15), ("eurusd", "EURUSD=X", 22), ("wti", "CL=F", 5), ("iron", "TIO=F", 5)
+            ("dax", "^GDAXI", 15), ("eurusd", "EURUSD=X", 22), ("wti", "CL=F", 5), ("iron", "TIO=F", 5),
+            ("sp500", "^GSPC", 21)
         ):
             provider_futures[key] = executor.submit(
                 _cached_autofetch_provider, f"yahoo_pct:{symbol}:{days}",
@@ -1276,7 +1277,7 @@ def autofetch_data(request: Request, user: str = Depends(require_admin)):
             calendar_surprises = calendar_data.get("calendar_surprises", [])
             upcoming_events = calendar_data.get("upcoming_events", {})
         cleveland_data = provider_futures["cleveland_pce"].result()
-        for key in ("dax", "eurusd", "wti", "iron"):
+        for key in ("dax", "eurusd", "wti", "iron", "sp500"):
             market_series[key] = provider_futures[key].result()
 
     auto_inputs = _calendar_autofetch_inputs(calendar_surprises, claims_delta)
@@ -1304,6 +1305,7 @@ def autofetch_data(request: Request, user: str = Depends(require_admin)):
         "nfp": {"icsa_change_k": icsa_delta, "ccsa_change_k": ccsa_delta},
         "cpi": {"gas_oil_pct_change": oil_pct,
                 "cpi_clev": cleveland_data.get("cpi_clev") if cleveland_data else None},
+        "ppi": {"sp500_prev_mom_pct": market_series["sp500"]},
         "gbp": {"uk_gas_petrol_pct": brent_pct},
         "eur": {"ttf_gas_brent_pct": eur_energy_pct},
         "fomc": {"us2y_change_bps": us2y_change_bps},
@@ -1313,6 +1315,7 @@ def autofetch_data(request: Request, user: str = Depends(require_admin)):
                               "pre_drift_2h_pips": atr_data["pre_drift_2h_pips"]}
                              if atr_data else None),
             "dax40_15d_pct": market_series["dax"], "eurusd_22d_pct": market_series["eurusd"],
+            "sp500_prev_mom_pct": market_series["sp500"],
             "wti_5d_pct": market_series["wti"], "iron_ore_5d_pct": market_series["iron"],
         },
         "auto_inputs": auto_inputs,
@@ -1610,11 +1613,13 @@ def _spike_rows(
     return rows
 
 # ---------------------------------------------------------------------------
-# PPI V2 predictor + post-release decoder
+# PPI V3 predictor + post-release decoder
 # ---------------------------------------------------------------------------
 class PPIInput(BaseModel):
     user_email: str
     ppi_mom_consensus: float = 0.3
+    core_ppi_mom_consensus: float = 0.2
+    sp500_prev_mom_pct: float = 0.0
     ism_srv_prices: float = 73.0
     ism_srv_prices_prev: float = 74.0
     ism_mfg_prices: float = 75.2
@@ -1640,53 +1645,73 @@ def predict_ppi(data: PPIInput, user: str = Depends(require_admin)):
     increment_usage(user)
     clamp = lambda v: max(-1.0, min(1.0, v))
     srv_delta = data.ism_srv_prices - data.ism_srv_prices_prev
+    mfg_delta = data.ism_mfg_prices - data.ism_mfg_prices_prev
 
-    sig_srv = clamp((srv_delta + ((data.ism_srv_prices - 55.0) * 0.3)) / 4.0)
-    sig_mfg = clamp(((data.ism_mfg_prices - data.ism_mfg_prices_prev) + ((data.ism_mfg_prices - 52.0) * 0.3)) / 4.0)
+    sig_srv = clamp(srv_delta / 4.0)
+    sig_mfg = clamp(mfg_delta / 6.0)
+    sig_sp500 = clamp(data.sp500_prev_mom_pct / 4.5)
     sig_oil = clamp(data.gas_oil_pct_change / 6.0)
-    sig_fed = clamp(((data.regional_fed_prices - data.regional_fed_prices_prev) + ((data.regional_fed_prices - 20.0) * 0.25)) / 8.0)
     sig_frt = clamp(data.freight_rate_pct / 8.0)
     sig_met = clamp(data.agri_metals_pct / 5.0)
-    sig_nfib = clamp((data.nfib_price_plans - 22.0) / 8.0)
-    sig_imp = clamp(data.import_price_surprise / 0.3)
 
-    score = round(
-        (sig_srv * 22) + (sig_mfg * 18) + (sig_oil * 18) + (sig_fed * 14) +
-        (sig_frt * 8) + (sig_met * 8) + (sig_nfib * 7) + (sig_imp * 5), 1
+    raw_core = (sig_srv * 50.0) + (sig_sp500 * 30.0) + (sig_mfg * 20.0)
+    consensus_hurdle = (data.core_ppi_mom_consensus - 0.22) * 55.0
+    core_score = round(raw_core - consensus_hurdle, 1)
+
+    headline_hurdle = (data.ppi_mom_consensus - 0.22) * 45.0
+    headline_score = round(
+        (core_score * 0.65) + (sig_oil * 22.0) + (sig_met * 8.0) +
+        (sig_frt * 5.0) - headline_hurdle, 1
     )
+    score = core_score
 
-    # V2 safeguard 1: sharp oil drops widen retail fuel margins, which PPI counts as a price gain
-    margin_offset = data.gas_oil_pct_change < -10.0
-    if margin_offset:
-        score = round(score + 4.0, 1)
+    buffer = 37.0 if data.is_jan_or_jul else 27.0
+    buffer_reason = "Jan/Jul seasonal-reset window" if data.is_jan_or_jul else "standard ±27 Core gate"
 
-    # V2 safeguard 2: dynamic no-trade buffer
-    buffer = 35.0 if data.is_jan_or_jul else 25.0
-    buffer_reason = "Jan/Jul seasonal-reset window" if data.is_jan_or_jul else "standard gate"
-    if (data.gas_oil_pct_change > 8.0 and srv_delta < -1.5) or (data.gas_oil_pct_change < -8.0 and srv_delta > 1.5):
-        if buffer < 38.0:
-            buffer = 38.0
-            buffer_reason = "oil and ISM services prices are pulling in opposite directions"
+    blocked_reason = None
+    if abs(data.gas_oil_pct_change) > 10.0:
+        blocked_reason = "Extreme oil swing (>±10%) distorts BLS retail fuel margins"
+    elif (srv_delta >= 2.0 and mfg_delta <= -2.0) or (srv_delta <= -2.0 and mfg_delta >= 2.0):
+        blocked_reason = "ISM Services and Manufacturing prices are diverging"
+    elif (core_score != 0 and headline_score != 0 and
+          (core_score > 0) != (headline_score > 0) and
+          abs(headline_score - core_score) >= 35.0):
+        blocked_reason = "Split signal: Core and Headline PPI pulling in opposite directions"
 
-    if abs(score) < buffer:
+    if blocked_reason:
+        bias, bias_dir, mult = "NEUTRAL", 0, 0.55
+        verdict = "NO-TRADE / LOW EDGE"
+        tier = f"NO-TRADE / LOW EDGE (guard: {blocked_reason})"
+        summary = f"Core Score {core_score:+.1f}; Headline Score {headline_score:+.1f}. NO-TRADE guard: {blocked_reason}."
+    elif abs(score) < buffer:
         bias, bias_dir, mult = "NEUTRAL", 0, 0.55
         verdict = "NO-TRADE / LOW EDGE"
         tier = f"NO-TRADE / LOW EDGE (±{buffer:g} gate: {buffer_reason})"
-        summary = f"Score {score:+.1f} is inside the ±{buffer:g} gate ({buffer_reason}). Skip the PPI spike and wait for the print."
-    elif score >= buffer:
-        strong = score >= buffer + 20
-        bias, bias_dir, mult = "HOTTER", 1, (1.2 if strong else 0.9)
-        verdict = "HOTTER (USD BULLISH / GOLD BEARISH)"
-        tier = ("TIER 1 " if strong else "TIER 2 ") + verdict
-        summary = f"Producer-price proxies sit above the {data.ppi_mom_consensus}% consensus (score {score:+.1f} vs ±{buffer:g} gate). Lean USD up, Gold down."
+        summary = f"Core Score {score:+.1f}; Headline Score {headline_score:+.1f}. Core Score is inside the ±{buffer:g} gate ({buffer_reason}). Skip the PPI spike and wait for the print."
     else:
-        strong = score <= -(buffer + 20)
-        bias, bias_dir, mult = "COOLER", -1, (1.2 if strong else 0.9)
-        verdict = "COOLER (USD BEARISH / GOLD BULLISH)"
-        tier = ("TIER 1 " if strong else "TIER 2 ") + verdict
-        summary = f"Producer-price proxies sit below the {data.ppi_mom_consensus}% consensus (score {score:+.1f} vs ±{buffer:g} gate). Lean USD down, Gold up."
-    if margin_offset:
-        summary += " Includes the +4.0 retail-margin offset for the sharp oil drop."
+        directional_verdict = "HOTTER (USD BULLISH / GOLD BEARISH)" if score > 0 else "COOLER (USD BEARISH / GOLD BULLISH)"
+        bias = "HOTTER" if score > 0 else "COOLER"
+        bias_dir = 1 if score > 0 else -1
+        abs_score = abs(score)
+
+        if abs_score >= buffer + 18.0:
+            mult = 1.2
+            risk_label = "TIER 1 HIGH CONVICTION (1.0x Risk)"
+        elif abs_score >= buffer + 3.0:
+            mult = 0.9
+            risk_label = "TIER 2 STANDARD CONVICTION (0.75x Risk)"
+        else:
+            mult = 0.65
+            risk_label = "MODERATE LEAN (0.5x Reduced Risk)"
+
+        verdict = directional_verdict
+        tier = f"{risk_label} — {verdict}"
+        if abs_score < buffer + 3.0:
+            summary = f"Core Score {score:+.1f}; Headline Score {headline_score:+.1f}. Moderate Core lean — trade at 0.5x reduced risk."
+        elif score > 0:
+            summary = f"Core Score {score:+.1f}; Headline Score {headline_score:+.1f}. Core PPI momentum sits above its {data.core_ppi_mom_consensus}% consensus anchor (gate ±{buffer:g}). Lean USD up, Gold down."
+        else:
+            summary = f"Core Score {score:+.1f}; Headline Score {headline_score:+.1f}. Core PPI momentum sits below its {data.core_ppi_mom_consensus}% consensus anchor (gate ±{buffer:g}). Lean USD down, Gold up."
 
     assets = [
         {"pair": "XAU/USD (Gold)", "base": 145, "inv": True,  "note": "PPI moves are usually smaller than CPI; let the spread settle for 2 minutes"},
@@ -1694,8 +1719,9 @@ def predict_ppi(data: PPIInput, user: str = Depends(require_admin)):
         {"pair": "EUR/USD",        "base": 58,  "inv": True,  "note": "Cleaner follow-through when core PPI agrees with headline"},
         {"pair": "GBP/USD",        "base": 62,  "inv": True,  "note": "Wide spreads at 8:30 AM ET; wait for the 5m candle"},
     ]
-    return {"score": score, "bias": bias, "verdict": verdict, "tier": tier, "buffer": buffer,
-            "buffer_reason": buffer_reason, "margin_offset_applied": margin_offset,
+    return {"score": score, "core_score": core_score, "headline_score": headline_score,
+            "bias": bias, "verdict": verdict, "tier": tier, "buffer": buffer,
+            "buffer_reason": buffer_reason, "blocked_reason": blocked_reason,
             "summary": summary,
             "pairs": _spike_rows(assets, bias_dir, mult, score=score, max_score=100)}
 
@@ -2921,7 +2947,7 @@ MAX_EVENTS = 40
 MAX_EVENTS_CHARS = 400_000
 # Clients only receive the inputs the post-release decoder needs (the consensus), never the proxy inputs.
 PUBLIC_EVENT_INPUT_KEYS = {
-    "USD_NFP": ("consensus_nfp",), "USD_CPI": ("cpi_mom_consensus",), "USD_PPI": ("ppi_mom_consensus",),
+    "USD_NFP": ("consensus_nfp",), "USD_CPI": ("cpi_mom_consensus",), "USD_PPI": ("ppi_mom_consensus", "core_ppi_mom_consensus"),
     "GBP_CPI": ("uk_cpi_consensus",), "EUR_CPI": ("eur_cpi_consensus",), "EUR_PMI": ("eur_comp_pmi_consensus",),
 }
 _EVENTS_LOCK = threading.Lock()
@@ -5112,7 +5138,7 @@ def index():
       <div class="tabs" id="tabsBox" style="margin:0;">
         <button class="tab active" id="tabNFP" onclick="switchTab('NFP')">🇺🇸 NFP V2 Predictor</button>
         <button class="tab" id="tabCPI" onclick="switchTab('CPI')">🔥 CPI Predictor</button>
-        <button class="tab" id="tabPPI" onclick="switchTab('PPI')">🏭 PPI V2 Predictor</button>
+        <button class="tab" id="tabPPI" onclick="switchTab('PPI')">🏭 PPI V3 Predictor</button>
         <button class="tab" id="tabFOMC" onclick="switchTab('FOMC')">🏛️ FOMC &amp; Fed Chair</button>
       </div>
       <div style="display:flex; gap:0.5rem; flex-wrap:wrap;">
@@ -5297,9 +5323,11 @@ def index():
 
     <div id="viewPPI" class="grid hidden">
       <div class="card desk-only" id="ppiInputCard">
-        <h2><span>1. PPI V2 Leading Producer-Price Proxies</span> <span style="font-size:0.75rem; color:var(--muted);">8-Factor Model + V2 Safeguards</span></h2>
+        <h2><span>1. PPI V3 Core-Anchored Producer-Price Proxies</span> <span style="font-size:0.75rem; color:var(--muted);">Core Momentum Engine + 3 Guards</span></h2>
         <div class="form-grid">
           <div><label>PPI MoM Consensus (%) [Reference]</label><input type="number" id="ppi_cons" value="0.3" step="0.05" /></div>
+          <div><label>Core PPI MoM Consensus (%) [Target]</label><input type="number" id="ppi_core_cons" value="0.2" step="0.05" /></div>
+          <div><label>S&amp;P 500 Prior-Month % Δ [30% Core Fee Proxy]</label><input type="number" id="ppi_sp500" value="0.0" step="0.1" /></div>
           <div><label>WTI Oil / Gas Monthly % Δ [18%]</label><input type="number" id="ppi_gas" value="-10.3" step="0.1" /></div>
           <div><label>ISM Services Prices Paid [22%]</label><input type="number" id="ppi_srvp" value="73.0" step="0.1" /></div>
           <div><label>ISM Services Prices Prev</label><input type="number" id="ppi_srvp_p" value="74.0" step="0.1" /></div>
@@ -5313,10 +5341,10 @@ def index():
           <div><label>Import Price Surprise (%) [5%]</label><input type="number" id="ppi_imp" value="0.0" step="0.1" /></div>
           <div class="check-row">
             <input type="checkbox" id="ppi_jj" />
-            <label for="ppi_jj" style="margin:0; color:var(--text); cursor:pointer;">Jan / Jul Seasonal-Reset Window? (Widens No-Trade Gate to ±35)</label>
+            <label for="ppi_jj" style="margin:0; color:var(--text); cursor:pointer;">Jan / Jul Seasonal-Reset Window? (Widens No-Trade Gate to ±40)</label>
           </div>
         </div>
-        <button class="btn" style="width:100%; margin-top:1rem;" onclick="calcPPI()">Calculate PPI V2 Outcome &amp; Gold/FX Spikes</button>
+        <button class="btn" style="width:100%; margin-top:1rem;" onclick="calcPPI()">Calculate PPI V3 Outcome &amp; Gold/FX Spikes</button>
 
         <details class="source-guide" open>
           <summary>📖 Where to Find Manual PPI Numbers (Free Official Links)</summary>
@@ -5351,7 +5379,7 @@ def index():
         </div>
 
         <div class="card desk-only" id="ppiDeskCard">
-          <h2><span>2. PPI V2 Forecast &amp; XAU/USD + FX Spike Matrix</span> <span id="ppiTier" style="font-size:0.75rem; color:var(--gold);"></span></h2>
+          <h2><span>2. PPI V3 Forecast &amp; XAU/USD + FX Spike Matrix</span> <span id="ppiTier" style="font-size:0.75rem; color:var(--gold);"></span></h2>
           <div class="verdict-box" id="ppiBox">
             <div style="display:flex; justify-content:space-between; align-items:center; margin-bottom:0.4rem;">
               <span id="ppiBias" class="big-score bull">READY</span>
@@ -5983,6 +6011,8 @@ def index():
       }
       if (data.cpi.cpi_clev !== null && data.cpi.cpi_clev !== undefined)
         document.getElementById("cpi_clev").value = data.cpi.cpi_clev;
+      if (data.ppi && data.ppi.sp500_prev_mom_pct !== null && data.ppi.sp500_prev_mom_pct !== undefined)
+        document.getElementById("ppi_sp500").value = data.ppi.sp500_prev_mom_pct;
       if (data.gbp) {
         const g = document.getElementById("gbpcpi_uk_gas_petrol_pct");
         if (g && data.gbp.uk_gas_petrol_pct !== null && data.gbp.uk_gas_petrol_pct !== undefined)
@@ -6328,6 +6358,8 @@ def index():
     const val = id => Number(document.getElementById(id).value);
     return {
       ppi_mom_consensus: val("ppi_cons"),
+      core_ppi_mom_consensus: val("ppi_core_cons"),
+      sp500_prev_mom_pct: val("ppi_sp500"),
       ism_srv_prices: val("ppi_srvp"),
       ism_srv_prices_prev: val("ppi_srvp_p"),
       ism_mfg_prices: val("ppi_mfgp"),
@@ -6347,7 +6379,7 @@ def index():
     latestDeskResults.PPI = data;
     setVerdict("ppi", data, { up: "HOTTER (USD BULLISH / GOLD BEARISH)", down: "COOLER (USD BEARISH / GOLD BULLISH)", flat: "NO-TRADE / LOW EDGE" });
     document.getElementById("ppiTier").innerText = data.tier;
-    document.getElementById("ppiScore").innerText = `Score: ${data.score > 0 ? "+" : ""}${data.score} | Gate: ±${data.buffer}`;
+    document.getElementById("ppiScore").innerText = `Core Score: ${data.core_score > 0 ? "+" : ""}${data.core_score} | Headline Score: ${data.headline_score > 0 ? "+" : ""}${data.headline_score} | Gate: ±${data.buffer}`;
     document.getElementById("ppiSummary").innerText = data.summary;
     document.getElementById("ppiPairs").innerHTML = pairRows(data.pairs, false, "PPI");
   }
@@ -6655,7 +6687,7 @@ def index():
         ["uk_gas_petrol_pct", "UK Gas / Petrol Monthly % Δ [8%]", 3.5, 0.1],
         ["rec_starting_salaries", "REC Starting Salaries Index [7%]", 53.0, 0.1]
       ],
-      checks: [["is_ofgem_reset_month", "Ofgem Energy-Cap Reset Month? April / October (Widens No-Trade Gate to ±35)"]],
+      checks: [["is_ofgem_reset_month", "Ofgem Energy-Cap Reset Month? April / October (Widens No-Trade Gate to ±40)"]],
       labels: { up: "HOTTER UK CPI (GBP BULLISH)", down: "COOLER UK CPI (GBP BEARISH)", flat: "NO-TRADE / LOW EDGE" }
     },
     GBP_JOBS: {
