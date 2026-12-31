@@ -5199,7 +5199,7 @@ def index():
     <div id="scrollProgress" role="progressbar" aria-label="Page scroll progress" aria-valuemin="0" aria-valuemax="100" aria-valuenow="0"></div>
     <nav class="landing-nav" aria-label="Main navigation">
       <a class="landing-brand" href="#authSection" aria-label="A&M Group home">
-        <span class="landing-brand-mark"><img src="/static/crest.jpg" alt="A&amp;M Group Crest" onerror="this.style.display='none'; this.nextElementSibling.style.display='block'" /><span style="display:none;">A&amp;M</span></span>
+        <span class="landing-brand-mark"><img src="/static/crest.jpeg" alt="A&amp;M Group Crest" onerror="this.style.display='none'; this.nextElementSibling.style.display='block'" /><span style="display:none;">A&amp;M</span></span>
         <span><span class="landing-brand-name">A&amp;M GROUP</span><span class="landing-brand-tagline" style="display:block;">Impacting Lives</span></span>
       </a>
       <div class="landing-nav-links">
@@ -5215,7 +5215,7 @@ def index():
 
     <section class="landing-hero" aria-labelledby="landing-title">
       <div class="hero-copy reveal">
-        <img class="hero-crest" src="/static/crest.jpg" alt="A&amp;M Group Crest" />
+        <img class="hero-crest" src="/static/crest.jpeg" alt="A&amp;M Group Crest" />
         <p class="hero-eyebrow">A&amp;M GROUP</p>
         <h1 id="landing-title" class="reveal">IMPACTING LIVES</h1>
         <p class="hero-subtitle">Vision &bull; Purpose &bull; Leadership &bull; Strategic Direction</p>
@@ -5346,7 +5346,7 @@ def index():
     </section>
 
     <footer class="landing-footer">
-      <img class="footer-crest" src="/static/crest.jpg" alt="A&amp;M Group Crest" />
+      <img class="footer-crest" src="/static/crest.jpeg" alt="A&amp;M Group Crest" />
       <p class="footer-motto">A&amp;M GROUP &mdash; Impacting lives, one business, one opportunity, and one person at a time.</p>
       <nav class="landing-footer-links" aria-label="Footer navigation">
         <a href="#who-we-are">Who We Are</a>
