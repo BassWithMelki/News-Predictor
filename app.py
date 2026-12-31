@@ -21,6 +21,7 @@ from datetime import datetime, timezone
 import requests
 from fastapi import FastAPI, HTTPException, Depends, Request, Response
 from fastapi.responses import HTMLResponse
+from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel
 import uvicorn
 
@@ -49,6 +50,7 @@ app = FastAPI(
     redoc_url="/redoc" if _docs_on else None,
     openapi_url="/openapi.json" if _docs_on else None,
 )
+app.mount("/static", StaticFiles(directory="static", check_dir=False), name="static")
 
 ADMIN_EMAIL = os.getenv("ADMIN_EMAIL", "admin@amgroup.com").strip().lower()
 FRED_API_KEY = os.getenv("FRED_API_KEY", "").strip()
@@ -4929,7 +4931,7 @@ def index():
 <head>
 <meta charset="UTF-8" />
 <meta name="viewport" content="width=device-width, initial-scale=1.0" />
-<title>A&M Group | Trading & Finance Red-Folder Terminal</title>
+<title>A&amp;M Group | Impacting Lives</title>
 <style>
   :root {
     --bg: #051c15; --card: #0a2920; --border: #17493a;
@@ -5040,61 +5042,266 @@ def index():
   #clientQueue { display: none; }
   .client-mode #clientQueue { display: block; }
   .client-mode .grid, .client-mode #tabsRow, .client-mode #curFilter, .client-mode #fetchStatus { display: none !important; }
+  #authSection { color: #f8f7f2; background: #041c18; width: 100vw; margin-left: calc(50% - 50vw); margin-top: -1.25rem; overflow: hidden; }
+  #authSection a { text-decoration: none; }
+  #authSection a:focus-visible, #authSection button:focus-visible { outline: 2px solid #f3cf65; outline-offset: 3px; }
+  .landing-nav { min-height: 82px; display: grid; grid-template-columns: 1fr auto 1fr; align-items: center; gap: 1.5rem; padding: 0.85rem clamp(1rem, 5vw, 5rem); border-bottom: 1px solid rgba(140,192,173,0.24); }
+  .landing-brand { display: flex; align-items: center; gap: 0.8rem; color: #f8f7f2; min-width: 220px; }
+  .landing-brand-mark { width: 48px; height: 48px; flex: 0 0 48px; border: 1px solid #d4af37; border-radius: 50%; display: grid; place-items: center; overflow: hidden; color: #f3cf65; font-weight: 900; }
+  .landing-brand-mark img { width: 100%; height: 100%; object-fit: cover; }
+  .landing-brand-name { font-size: 0.82rem; font-weight: 900; letter-spacing: 0.16em; }
+  .landing-brand-tagline { color: #8cc0ad; font-size: 0.78rem; letter-spacing: 0.06em; margin-top: 0.15rem; }
+  .landing-nav-links { display: flex; align-items: center; justify-content: center; gap: clamp(1rem, 3vw, 2.5rem); }
+  .landing-nav-links a, .landing-footer-links a { color: #e4eee8; font-size: 0.87rem; transition: color 160ms ease; }
+  .landing-nav-links a:hover, .landing-footer-links a:hover { color: #f3cf65; }
+  .landing-nav-actions { display: flex; align-items: center; justify-self: end; gap: 0.7rem; }
+  .landing-nav-actions .btn, .landing-nav-actions .btn-outline { padding: 0.65rem 1rem; border-radius: 4px; }
+  .landing-nav-actions .btn { color: #041c18; background: linear-gradient(135deg,#f3cf65,#d4af37); }
+  .landing-nav-actions .btn-outline { color: #f8f7f2; border-color: rgba(140,192,173,0.65); }
+  .landing-hero { display: grid; grid-template-columns: minmax(0,1.1fr) minmax(330px,0.72fr); align-items: center; gap: clamp(2rem, 7vw, 7rem); max-width: 1440px; margin: 0 auto; padding: clamp(3.5rem, 8vw, 7.5rem) clamp(1.25rem, 8vw, 8rem); }
+  .hero-copy { max-width: 670px; }
+  .hero-crest { width: 94px; height: 94px; object-fit: contain; border: 1px solid rgba(212,175,55,0.62); border-radius: 50%; padding: 0.35rem; margin-bottom: 1.6rem; }
+  .hero-eyebrow { color: #8cc0ad; font-size: 0.78rem; font-weight: 800; letter-spacing: 0.26em; margin-bottom: 0.7rem; }
+  .hero-copy h1 { color: #f8f7f2; font-family: Georgia, "Times New Roman", serif; font-weight: 500; font-size: clamp(2.7rem, 6vw, 5.7rem); line-height: 0.98; letter-spacing: 0.035em; }
+  .hero-subtitle { color: #f3cf65; font-size: clamp(0.9rem,1.4vw,1.06rem); letter-spacing: 0.045em; margin-top: 1.25rem; }
+  .hero-description { color: #c6d6cf; max-width: 590px; font-size: 1.06rem; line-height: 1.8; margin-top: 1.25rem; }
+  .hero-actions { display: flex; flex-wrap: wrap; gap: 0.8rem; margin-top: 2rem; }
+  .hero-actions .btn, .hero-actions .btn-outline { padding: 0.85rem 1.15rem; border-radius: 4px; font-size: 0.88rem; }
+  .hero-actions .btn { color: #041c18; background: linear-gradient(135deg,#f3cf65,#d4af37); }
+  .hero-actions .btn-outline { color: #f8f7f2; border-color: rgba(140,192,173,0.7); }
+  .auth-panel { background: #f8f7f2; color: #112420; border: 1px solid rgba(140,192,173,0.8); border-top: 3px solid #d4af37; padding: clamp(1.3rem, 3vw, 2.1rem); box-shadow: 0 24px 60px rgba(0,0,0,0.28); }
+  .auth-panel-logo { display: flex; justify-content: center; margin-bottom: 1rem; }
+  .auth-panel-logo .crest { width: 54px !important; height: 54px !important; background: #041c18; }
+  .auth-panel h2 { color: #112420; justify-content: center; text-align: center; font-family: Georgia, "Times New Roman", serif; font-size: 1.35rem; font-weight: 500; margin: 0 0 1.2rem; }
+  #authSection label { color: #43564f; font-size: 0.77rem; font-weight: 700; letter-spacing: 0.02em; margin-bottom: 0.3rem; }
+  #authSection input[type="text"], #authSection input[type="email"], #authSection input[type="password"] { background: #fff; color: #112420; border-color: #b9cec4; border-radius: 3px; padding: 0.72rem; }
+  #authSection .terms-check { background: #fff; color: #112420; border-color: #c5d7ce; }
+  #authSection .terms-check label { color: #112420 !important; }
+  #authSection .terms-link { color: #755b0a; }
+  #authSection .auth-submit { color: #041c18; background: linear-gradient(135deg,#f3cf65,#d4af37); border-radius: 3px; padding: 0.8rem 1rem; }
+  #authSection .auth-links, #authSection .auth-links a { color: #52665e; }
+  #authSection .auth-links a { color: #755b0a; }
+  #authSection #authErr, #authSection #resetErr { color: #a32828 !important; }
+  #authSection #resetOk { color: #16704d !important; }
+  .landing-light { background: #f8f7f2; color: #112420; padding: clamp(3.5rem, 7vw, 6rem) clamp(1.25rem, 7vw, 7rem); }
+  .landing-inner { max-width: 1240px; margin: 0 auto; }
+  .section-kicker { color: #866c19; font-size: 0.72rem; font-weight: 900; letter-spacing: 0.22em; text-transform: uppercase; }
+  .section-heading { color: #112420; font-family: Georgia, "Times New Roman", serif; font-size: clamp(2rem, 4vw, 3.2rem); font-weight: 500; line-height: 1.12; margin: 0.55rem 0 2rem; }
+  .identity-layout { display: grid; grid-template-columns: minmax(0,1.1fr) minmax(280px,0.9fr); align-items: stretch; gap: clamp(1.2rem, 3vw, 2.5rem); }
+  .identity-cards { display: grid; gap: 0.9rem; }
+  .identity-card { background: #fff; border: 1px solid #dce5df; border-top: 3px solid #d4af37; padding: 1.25rem 1.35rem; }
+  .identity-card h3, .value-card h3 { color: #112420; font-family: Georgia, "Times New Roman", serif; font-size: 1.2rem; font-weight: 600; margin-bottom: 0.55rem; }
+  .identity-card p, .value-card p { color: #42554e; font-size: 0.9rem; line-height: 1.72; }
+  .editorial-frame { border: 1px solid #8cc0ad; padding: 0.55rem; background: #fff; min-height: 100%; }
+  .editorial-frame img { width: 100%; height: 100%; min-height: 420px; max-height: 650px; display: block; object-fit: cover; }
+  .purpose-section { background: #041c18; color: #f8f7f2; padding: clamp(3.5rem, 8vw, 7rem) clamp(1.25rem, 7vw, 7rem); }
+  .purpose-layout { display: grid; grid-template-columns: minmax(0,1fr) minmax(280px,0.9fr); align-items: center; gap: clamp(2rem, 6vw, 6rem); }
+  .purpose-copy h2 { color: #f8f7f2; font-family: Georgia, "Times New Roman", serif; font-size: clamp(2rem, 4.1vw, 3.5rem); font-weight: 500; line-height: 1.12; margin: 0.7rem 0 1.3rem; }
+  .purpose-copy p { color: #c6d6cf; line-height: 1.85; margin-top: 1rem; }
+  .purpose-section .section-kicker { color: #8cc0ad; }
+  .purpose-photo { border: 1px solid #8cc0ad; padding: 0.55rem; }
+  .purpose-photo img { display: block; width: 100%; min-height: 340px; max-height: 560px; object-fit: cover; }
+  .values-section { background: #f8f7f2; color: #112420; padding: clamp(3.5rem, 7vw, 6rem) clamp(1.25rem, 7vw, 7rem); }
+  .values-section .section-heading { text-transform: uppercase; }
+  .values-grid { display: grid; grid-template-columns: repeat(3,minmax(0,1fr)); gap: 1rem; }
+  .value-card { background: #fff; border: 1px solid #dce5df; padding: 1.4rem; min-height: 185px; }
+  .value-icon { width: 36px; height: 36px; color: #a98417; margin-bottom: 0.8rem; }
+  .value-icon svg { width: 100%; height: 100%; fill: none; stroke: currentColor; stroke-width: 1.7; stroke-linecap: round; stroke-linejoin: round; }
+  .landing-footer { background: #041c18; color: #f8f7f2; text-align: center; padding: 3.5rem 1.25rem 2rem; border-top: 1px solid rgba(140,192,173,0.25); }
+  .footer-crest { width: 62px; height: 62px; object-fit: contain; border: 1px solid #d4af37; border-radius: 50%; padding: 0.25rem; margin-bottom: 1rem; }
+  .footer-motto { max-width: 740px; margin: 0 auto; color: #e0e9e3; font-family: Georgia, "Times New Roman", serif; font-size: clamp(1.1rem, 2.2vw, 1.5rem); line-height: 1.6; }
+  .landing-footer-links { display: flex; justify-content: center; flex-wrap: wrap; gap: 1.3rem 2rem; margin-top: 1.8rem; }
+  .landing-footer-links button { color: #e4eee8; background: transparent; border: 0; font: inherit; font-size: 0.87rem; cursor: pointer; }
+  .landing-footer-links button:hover { color: #f3cf65; }
+  @media (max-width: 900px) {
+    .landing-nav { flex-wrap: wrap; }
+    .landing-nav { display: flex; }
+    .landing-nav-links { order: 3; width: 100%; padding: 0.35rem 0 0.1rem; }
+    .landing-hero { grid-template-columns: 1fr; max-width: 760px; gap: 2.5rem; }
+    .hero-copy { max-width: none; }
+    .identity-layout, .purpose-layout { grid-template-columns: 1fr; }
+    .editorial-frame img { min-height: 320px; max-height: 460px; }
+    .purpose-photo img { min-height: 300px; max-height: 440px; }
+  }
+  @media (max-width: 680px) {
+    #authSection { margin-top: -0.7rem; }
+  }
+  @media (max-width: 600px) {
+    .landing-nav { gap: 0.8rem; }
+    .landing-brand { min-width: 0; }
+    .landing-nav-actions { margin-left: auto; }
+    .landing-nav-actions .btn, .landing-nav-actions .btn-outline { padding: 0.55rem 0.65rem; font-size: 0.75rem; }
+    .landing-nav-links { justify-content: space-between; gap: 0.5rem; }
+    .landing-nav-links a { font-size: 0.76rem; }
+    .landing-hero { padding-top: 3rem; padding-bottom: 3.5rem; }
+    .hero-crest { width: 76px; height: 76px; }
+    .hero-actions { flex-direction: column; align-items: stretch; }
+    .values-grid { grid-template-columns: 1fr; }
+    .value-card { min-height: 0; }
+  }
 </style>
 </head>
 <body>
 <div class="container">
-  <div id="authSection" class="auth-wrap">
-    <div style="text-align:center; margin-bottom:1.5rem;">
-      <div class="crest" style="margin: 0 auto 0.75rem auto; width:64px; height:64px; font-size:1.25rem;" id="authLogoSlot">A&amp;M</div>
-      <div class="dept-tag">A&amp;M Group</div>
-      <h2 style="justify-content:center; margin-top:0.25rem;">Trading &amp; Finance Department</h2>
-      <p style="font-size:0.85rem; color:var(--muted);">Sign in or register to access the Red-Folder Institutional Terminal</p>
-    </div>
-    <div id="authMain">
-    <div id="regFields" class="hidden">
-      <label>Full Name</label><input type="text" id="regName" placeholder="e.g. John Kamau" style="margin-bottom:0.75rem;" />
-      <label>WhatsApp / Phone Number</label><input type="text" id="regPhone" placeholder="e.g. +254 712 345678" style="margin-bottom:0.75rem;" />
-      <div class="terms-check">
-        <input type="checkbox" id="registerTerms" required />
-        <div><label for="registerTerms" style="color:var(--text); font-size:inherit; margin:0;">I have read and agree to the Terms &amp; Conditions, Risk Disclaimer, and Educational-Only Policy.</label>
-          <button type="button" class="terms-link" onclick="openTerms()">Read terms</button>
+  <div id="authSection">
+    <nav class="landing-nav" aria-label="Main navigation">
+      <a class="landing-brand" href="#authSection" aria-label="A&M Group home">
+        <span class="landing-brand-mark"><img src="/static/crest.jpeg" alt="A&amp;M Group Crest" onerror="this.style.display='none'; this.nextElementSibling.style.display='block'" /><span style="display:none;">A&amp;M</span></span>
+        <span><span class="landing-brand-name">A&amp;M GROUP</span><span class="landing-brand-tagline" style="display:block;">Impacting Lives</span></span>
+      </a>
+      <div class="landing-nav-links">
+        <a href="#who-we-are">Who We Are</a>
+        <a href="#our-purpose">Our Purpose</a>
+        <a href="#our-values">Our Values</a>
+      </div>
+      <div class="landing-nav-actions">
+        <button type="button" class="btn-outline" onclick="focusAuthEmail()">Sign In</button>
+        <button type="button" class="btn" onclick="focusAuthEmail()">Enter Terminal</button>
+      </div>
+    </nav>
+
+    <section class="landing-hero" aria-labelledby="landing-title">
+      <div class="hero-copy">
+        <img class="hero-crest" src="/static/crest.jpeg" alt="A&amp;M Group Crest" />
+        <p class="hero-eyebrow">A&amp;M GROUP</p>
+        <h1 id="landing-title">IMPACTING LIVES</h1>
+        <p class="hero-subtitle">Vision &bull; Purpose &bull; Leadership &bull; Strategic Direction</p>
+        <p class="hero-description">Building sustainable businesses that create opportunities, meet essential needs, and make life better for people and communities.</p>
+        <div class="hero-actions">
+          <button type="button" class="btn" onclick="focusAuthEmail()">Enter Trading Terminal (1st Event Free)</button>
+          <a class="btn-outline" href="#who-we-are">Read Our Story</a>
         </div>
       </div>
-    </div>
-    <label>Email Address</label><input type="email" id="authEmail" placeholder="you@example.com" style="margin-bottom:0.75rem;" />
-    <label>Password</label>
-    <div style="position:relative;">
-      <input type="password" id="authPass" placeholder="••••••••" style="margin-bottom:1rem; padding-right:2.5rem;" />
-      <button type="button" aria-label="Show password" title="Show password" onclick="togglePasswordVisibility('authPass', this)" style="position:absolute; right:10px; top:50%; transform:translateY(-50%); color:var(--gold); background:transparent; border:0; padding:0; cursor:pointer;">👁</button>
-    </div>
-    <p id="forgotRow" style="text-align:right; font-size:0.8rem; margin:-0.5rem 0 1rem 0;"><a href="#" style="color:var(--gold); font-weight:700;" onclick="showReset(); return false;">Forgot Password?</a></p>
-    <button class="btn" style="width:100%;" onclick="submitAuth()" id="authSubmitBtn">Sign In to Terminal</button>
-    <p id="authErr" style="color:var(--red); font-size:0.82rem; margin-top:0.6rem; text-align:center;"></p>
-    <p style="text-align:center; font-size:0.85rem; margin-top:1rem; color:var(--muted);">
-      <span id="togglePrompt">New to A&amp;M Group?</span>
-      <a href="#" style="color:var(--gold); font-weight:700;" onclick="toggleAuthMode(); return false;" id="toggleLink">Create Account</a>
-    </p>
-    <p style="text-align:center; margin-top:0.6rem;"><button type="button" class="terms-link" onclick="openTerms()">View Terms &amp; Risk Disclaimer</button></p>
-    </div>
 
-    <div id="resetView" class="hidden">
-      <h2 style="justify-content:center; margin-bottom:0.4rem;">Reset Your Password</h2>
-      <p style="font-size:0.82rem; color:var(--muted); margin-bottom:1rem; text-align:center;">Enter the email and WhatsApp number you registered with, then choose a new password.</p>
-      <label>Registered Email</label><input type="email" id="resetEmail" placeholder="you@example.com" style="margin-bottom:0.75rem;" />
-      <label>Registered WhatsApp Number</label><input type="text" id="resetPhone" placeholder="e.g. +254 712 345678" style="margin-bottom:0.75rem;" />
-      <label>New Password</label>
-      <div style="position:relative;">
-        <input type="password" id="resetPass" placeholder="At least 8 characters" style="margin-bottom:1rem; padding-right:2.5rem;" />
-        <button type="button" aria-label="Show password" title="Show password" onclick="togglePasswordVisibility('resetPass', this)" style="position:absolute; right:10px; top:50%; transform:translateY(-50%); color:var(--gold); background:transparent; border:0; padding:0; cursor:pointer;">👁</button>
+      <div class="auth-panel">
+        <div id="authMain">
+          <div class="auth-panel-logo"><div class="crest" id="authLogoSlot">A&amp;M</div></div>
+          <h2 id="authHeading">Sign In to Trading Terminal</h2>
+          <div id="regFields" class="hidden">
+            <label for="regName">Full Name</label><input type="text" id="regName" placeholder="e.g. John Kamau" style="margin-bottom:0.75rem;" />
+            <label for="regPhone">WhatsApp / Phone Number</label><input type="text" id="regPhone" placeholder="e.g. +254 712 345678" style="margin-bottom:0.75rem;" />
+            <div class="terms-check">
+              <input type="checkbox" id="registerTerms" required />
+              <div><label for="registerTerms" style="color:var(--text); font-size:inherit; margin:0;">I have read and agree to the Terms &amp; Conditions, Risk Disclaimer, and Educational-Only Policy.</label>
+                <button type="button" class="terms-link" onclick="openTerms()">Read terms</button>
+              </div>
+            </div>
+          </div>
+          <label for="authEmail">Email Address</label><input type="email" id="authEmail" placeholder="you@example.com" style="margin-bottom:0.75rem;" />
+          <label for="authPass">Password</label>
+          <div style="position:relative;">
+            <input type="password" id="authPass" placeholder="••••••••" style="margin-bottom:1rem; padding-right:2.5rem;" />
+            <button type="button" aria-label="Show password" title="Show password" onclick="togglePasswordVisibility('authPass', this)" style="position:absolute; right:10px; top:50%; transform:translateY(-50%); color:var(--gold); background:transparent; border:0; padding:0; cursor:pointer;">👁</button>
+          </div>
+          <p id="forgotRow" style="text-align:right; font-size:0.8rem; margin:-0.5rem 0 1rem 0;"><a href="#" onclick="showReset(); return false;">Forgot Password?</a></p>
+          <button class="btn auth-submit" style="width:100%;" onclick="submitAuth()" id="authSubmitBtn">Sign In to Terminal</button>
+          <p id="authErr" style="font-size:0.82rem; margin-top:0.6rem; text-align:center;"></p>
+          <p class="auth-links" style="text-align:center; font-size:0.85rem; margin-top:1rem;">
+            <span id="togglePrompt">New to A&amp;M Group?</span>
+            <a href="#" style="font-weight:700;" onclick="toggleAuthMode(); return false;" id="toggleLink">Create Account</a>
+          </p>
+          <p style="text-align:center; margin-top:0.6rem;"><button type="button" class="terms-link" onclick="openTerms()">View Terms &amp; Risk Disclaimer</button></p>
+        </div>
+
+        <div id="resetView" class="hidden">
+          <h2 style="justify-content:center; margin-bottom:0.4rem;">Reset Your Password</h2>
+          <p style="font-size:0.82rem; color:var(--muted); margin-bottom:1rem; text-align:center;">Enter the email and WhatsApp number you registered with, then choose a new password.</p>
+          <label for="resetEmail">Registered Email</label><input type="email" id="resetEmail" placeholder="you@example.com" style="margin-bottom:0.75rem;" />
+          <label for="resetPhone">Registered WhatsApp Number</label><input type="text" id="resetPhone" placeholder="e.g. +254 712 345678" style="margin-bottom:0.75rem;" />
+          <label for="resetPass">New Password</label>
+          <div style="position:relative;">
+            <input type="password" id="resetPass" placeholder="At least 8 characters" style="margin-bottom:1rem; padding-right:2.5rem;" />
+            <button type="button" aria-label="Show password" title="Show password" onclick="togglePasswordVisibility('resetPass', this)" style="position:absolute; right:10px; top:50%; transform:translateY(-50%); color:var(--gold); background:transparent; border:0; padding:0; cursor:pointer;">👁</button>
+          </div>
+          <button class="btn auth-submit" style="width:100%;" onclick="submitReset()" id="resetBtn">Reset Password</button>
+          <p id="resetErr" style="font-size:0.82rem; margin-top:0.6rem; text-align:center;"></p>
+          <p id="resetOk" style="font-size:0.85rem; margin-top:0.6rem; text-align:center; font-weight:700;"></p>
+          <p class="auth-links" style="text-align:center; font-size:0.85rem; margin-top:1rem;">
+            <a href="#" style="font-weight:700;" onclick="hideReset(); return false;">&larr; Back to Sign In</a>
+          </p>
+        </div>
       </div>
-      <button class="btn" style="width:100%;" onclick="submitReset()" id="resetBtn">Reset Password</button>
-      <p id="resetErr" style="color:var(--red); font-size:0.82rem; margin-top:0.6rem; text-align:center;"></p>
-      <p id="resetOk" style="color:var(--green); font-size:0.85rem; margin-top:0.6rem; text-align:center; font-weight:700;"></p>
-      <p style="text-align:center; font-size:0.85rem; margin-top:1rem; color:var(--muted);">
-        <a href="#" style="color:var(--gold); font-weight:700;" onclick="hideReset(); return false;">&larr; Back to Sign In</a>
-      </p>
-    </div>
+    </section>
+
+    <section class="landing-light" id="who-we-are" aria-labelledby="who-heading">
+      <div class="landing-inner">
+        <p class="section-kicker">A foundation for lasting impact</p>
+        <h2 class="section-heading" id="who-heading">Who We Are &bull; Our Vision &bull; Our Mission</h2>
+        <div class="identity-layout">
+          <div class="identity-cards">
+            <article class="identity-card">
+              <h3>Who We Are</h3>
+              <p>A&amp;M Group is a long-term business vision built around a simple belief: business should do more than generate profit. It should create opportunity, solve real problems, and improve the lives of the people it serves. Our ambition is to develop a responsible group of sustainable businesses that can grow over time while contributing positively to families and communities.</p>
+            </article>
+            <article class="identity-card">
+              <h3>Our Vision &mdash; Impacting Lives</h3>
+              <p>We envision a future in which A&amp;M Group's businesses help people live with greater dignity, opportunity, security, and hope. We want our success to be visible not only in the strength of our companies, but also in the positive difference they make in people's everyday lives.</p>
+            </article>
+            <article class="identity-card">
+              <h3>Our Mission</h3>
+              <p>To build and manage sustainable businesses that meet essential human needs, create fair employment, open doors for future generations, and reinvest responsibly in opportunities that strengthen our communities.</p>
+            </article>
+          </div>
+          <div class="editorial-frame"><img src="/static/mission-team.jpg" alt="A&amp;M Group Collaboration" onerror="this.style.display='none'" /></div>
+        </div>
+      </div>
+    </section>
+
+    <section class="purpose-section" id="our-purpose" aria-labelledby="purpose-heading">
+      <div class="landing-inner purpose-layout">
+        <div class="purpose-copy">
+          <p class="section-kicker">Empathy into practical, lasting good</p>
+          <h2 id="purpose-heading">The Story Behind Our Purpose</h2>
+          <p>The heart of A&amp;M Group comes from understanding that not every family can afford every opportunity. A childhood experience such as missing a school trip because the money was not available can stay with someone for years. It can remind us that what seems small to one person may mean a great deal to another.</p>
+          <p>That understanding inspires a desire to make life a little easier for people facing hardship: to help a child take part, to help a parent carry a little less worry, to give someone a fair chance at work, and to treat people with dignity. A&amp;M Group does not seek to erase the past; it seeks to turn empathy into practical, lasting good.</p>
+        </div>
+        <div class="purpose-photo"><img src="/static/purpose-trip.jpg" alt="Impacting Lives" onerror="this.style.display='none'" /></div>
+      </div>
+    </section>
+
+    <section class="values-section" id="our-values" aria-labelledby="values-heading">
+      <div class="landing-inner">
+        <p class="section-kicker">The principles that guide our work</p>
+        <h2 class="section-heading" id="values-heading">OUR 6 CORE VALUES</h2>
+        <div class="values-grid">
+          <article class="value-card">
+            <div class="value-icon"><svg viewBox="0 0 24 24" aria-hidden="true"><circle cx="12" cy="8" r="3.2"/><path d="M5 20c.7-3.4 3.1-5.2 7-5.2s6.3 1.8 7 5.2M4 7h2m12 0h2M12 2v2"/></svg></div>
+            <h3>Human Dignity</h3><p>Every person deserves to be treated with respect, whatever their circumstances.</p>
+          </article>
+          <article class="value-card">
+            <div class="value-icon"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M12 3 19 6v5c0 4.6-2.8 7.8-7 10-4.2-2.2-7-5.4-7-10V6l7-3Z"/><path d="m9 12 2 2 4-4"/></svg></div>
+            <h3>Integrity</h3><p>We aim to do business honestly, keep our commitments, and take responsibility for our decisions.</p>
+          </article>
+          <article class="value-card">
+            <div class="value-icon"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M4 19h16M6 16l4-5 3 3 5-8"/><path d="M15 6h3v3"/></svg></div>
+            <h3>Diligence</h3><p>We value disciplined work, learning, patience, and consistency over shortcuts.</p>
+          </article>
+          <article class="value-card">
+            <div class="value-icon"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M12 3 4 7v5c0 4 3.2 7.2 8 9 4.8-1.8 8-5 8-9V7l-8-4Z"/><path d="M8 12h8M12 8v8"/></svg></div>
+            <h3>Stewardship</h3><p>We protect capital, use resources carefully, and build businesses that can endure.</p>
+          </article>
+          <article class="value-card">
+            <div class="value-icon"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M12 20s-8-4.4-8-10a4.5 4.5 0 0 1 8-2.8A4.5 4.5 0 0 1 20 10c0 5.6-8 10-8 10Z"/><path d="M8 12h8m-4-4v8"/></svg></div>
+            <h3>Service</h3><p>We look for real needs we can meet and practical ways to help.</p>
+          </article>
+          <article class="value-card">
+            <div class="value-icon"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M4 20V8l8-4 8 4v12M8 20v-6h8v6"/><path d="M9 9h.01M15 9h.01"/></svg></div>
+            <h3>Opportunity</h3><p>We want our businesses to create jobs, develop skills, and open pathways for others.</p>
+          </article>
+        </div>
+      </div>
+    </section>
+
+    <footer class="landing-footer">
+      <img class="footer-crest" src="/static/crest.jpeg" alt="A&amp;M Group Crest" />
+      <p class="footer-motto">A&amp;M GROUP &mdash; Impacting lives, one business, one opportunity, and one person at a time.</p>
+      <nav class="landing-footer-links" aria-label="Footer navigation">
+        <a href="#who-we-are">Who We Are</a>
+        <a href="#our-purpose">Our Purpose</a>
+        <a href="#our-values">Our Values</a>
+        <button type="button" onclick="openTerms()">View Terms &amp; Risk Disclaimer</button>
+      </nav>
+    </footer>
   </div>
 
   <div id="appSection" class="hidden">
@@ -5560,6 +5767,13 @@ def index():
 
 <script>
   let isRegister = false;
+  function focusAuthEmail() {
+    const email = document.getElementById("authEmail");
+    if (email) {
+      email.focus();
+      email.scrollIntoView({ behavior: "smooth", block: "center" });
+    }
+  }
   function safeStorageGet(key) {
     try { return localStorage.getItem(key); }
     catch (err) { console.warn("Browser storage is unavailable.", err); return null; }
@@ -5707,6 +5921,7 @@ def index():
     isRegister = !isRegister;
     document.getElementById("regFields").classList.toggle("hidden", !isRegister);
     document.getElementById("authSubmitBtn").innerText = isRegister ? "Create A&M Account" : "Sign In to Terminal";
+    document.getElementById("authHeading").innerText = isRegister ? "Create A&M Account" : "Sign In to Trading Terminal";
     document.getElementById("togglePrompt").innerText = isRegister ? "Already have an account?" : "New to A&M Group?";
     document.getElementById("toggleLink").innerText = isRegister ? "Sign In" : "Create Account";
     document.getElementById("authErr").innerText = "";
