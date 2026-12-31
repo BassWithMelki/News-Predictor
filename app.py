@@ -4933,6 +4933,7 @@ def index():
 <meta name="viewport" content="width=device-width, initial-scale=1.0" />
 <title>A&amp;M Group | Impacting Lives</title>
 <style>
+  html { scroll-behavior: smooth; overflow-x: hidden; }
   :root {
     --bg: #051c15; --card: #0a2920; --border: #17493a;
     --gold: #d4af37; --gold-bright: #f3cf65; --text: #f3f6f4;
@@ -5042,10 +5043,12 @@ def index():
   #clientQueue { display: none; }
   .client-mode #clientQueue { display: block; }
   .client-mode .grid, .client-mode #tabsRow, .client-mode #curFilter, .client-mode #fetchStatus { display: none !important; }
-  #authSection { color: #f8f7f2; background: #041c18; width: 100vw; margin-left: calc(50% - 50vw); margin-top: -1.25rem; overflow: hidden; }
+  #authSection { color: #f8f7f2; background: #041c18; width: 100vw; margin-left: calc(50% - 50vw); margin-top: -1.25rem; overflow-x: clip; }
+  #scrollProgress { position: fixed; top: 0; left: 0; z-index: 2000; width: 100%; height: 3px; background: #d4af37; transform: scaleX(0); transform-origin: left center; pointer-events: none; }
   #authSection a { text-decoration: none; }
   #authSection a:focus-visible, #authSection button:focus-visible { outline: 2px solid #f3cf65; outline-offset: 3px; }
-  .landing-nav { min-height: 82px; display: grid; grid-template-columns: 1fr auto 1fr; align-items: center; gap: 1.5rem; padding: 0.85rem clamp(1rem, 5vw, 5rem); border-bottom: 1px solid rgba(140,192,173,0.24); }
+  .landing-nav { position: sticky; top: 0; z-index: 1200; min-height: 82px; display: grid; grid-template-columns: 1fr auto 1fr; align-items: center; gap: 1.5rem; padding: 0.85rem clamp(1rem, 5vw, 5rem); border-bottom: 1px solid rgba(140,192,173,0.24); background: rgba(4,28,24,0.82); -webkit-backdrop-filter: blur(12px); backdrop-filter: blur(12px); transition: background-color 220ms ease, box-shadow 220ms ease; }
+  .landing-nav.is-scrolled { background: rgba(4,28,24,0.97); box-shadow: 0 10px 28px rgba(0,0,0,0.22); }
   .landing-brand { display: flex; align-items: center; gap: 0.8rem; color: #f8f7f2; min-width: 220px; }
   .landing-brand-mark { width: 48px; height: 48px; flex: 0 0 48px; border: 1px solid #d4af37; border-radius: 50%; display: grid; place-items: center; overflow: hidden; color: #f3cf65; font-weight: 900; }
   .landing-brand-mark img { width: 100%; height: 100%; object-fit: cover; }
@@ -5054,6 +5057,7 @@ def index():
   .landing-nav-links { display: flex; align-items: center; justify-content: center; gap: clamp(1rem, 3vw, 2.5rem); }
   .landing-nav-links a, .landing-footer-links a { color: #e4eee8; font-size: 0.87rem; transition: color 160ms ease; }
   .landing-nav-links a:hover, .landing-footer-links a:hover { color: #f3cf65; }
+  .landing-nav-links a.active { color: #f3cf65; text-decoration: underline; text-decoration-color: #d4af37; text-decoration-thickness: 2px; text-underline-offset: 0.4rem; }
   .landing-nav-actions { display: flex; align-items: center; justify-self: end; gap: 0.7rem; }
   .landing-nav-actions .btn, .landing-nav-actions .btn-outline { padding: 0.65rem 1rem; border-radius: 4px; }
   .landing-nav-actions .btn { color: #041c18; background: linear-gradient(135deg,#f3cf65,#d4af37); }
@@ -5062,8 +5066,8 @@ def index():
   .hero-copy { max-width: 670px; }
   .hero-crest { width: 94px; height: 94px; object-fit: contain; border: 1px solid rgba(212,175,55,0.62); border-radius: 50%; padding: 0.35rem; margin-bottom: 1.6rem; }
   .hero-eyebrow { color: #8cc0ad; font-size: 0.78rem; font-weight: 800; letter-spacing: 0.26em; margin-bottom: 0.7rem; }
-  .hero-copy h1 { color: #f8f7f2; font-family: Georgia, "Times New Roman", serif; font-weight: 500; font-size: clamp(2.7rem, 6vw, 5.7rem); line-height: 0.98; letter-spacing: 0.035em; }
-  .hero-subtitle { color: #f3cf65; font-size: clamp(0.9rem,1.4vw,1.06rem); letter-spacing: 0.045em; margin-top: 1.25rem; }
+  .hero-copy h1 { color: #f8f7f2; font-family: Georgia, "Times New Roman", serif; font-weight: 500; font-size: clamp(2rem, 7.2vw, 5.7rem); line-height: 0.98; letter-spacing: 0.035em; }
+  .hero-subtitle { color: #f3cf65; font-size: clamp(0.78rem, 1.5vw, 1.06rem); letter-spacing: 0.045em; margin-top: 1.25rem; }
   .hero-description { color: #c6d6cf; max-width: 590px; font-size: 1.06rem; line-height: 1.8; margin-top: 1.25rem; }
   .hero-actions { display: flex; flex-wrap: wrap; gap: 0.8rem; margin-top: 2rem; }
   .hero-actions .btn, .hero-actions .btn-outline { padding: 0.85rem 1.15rem; border-radius: 4px; font-size: 0.88rem; }
@@ -5072,7 +5076,7 @@ def index():
   .auth-panel { background: #f8f7f2; color: #112420; border: 1px solid rgba(140,192,173,0.8); border-top: 3px solid #d4af37; padding: clamp(1.3rem, 3vw, 2.1rem); box-shadow: 0 24px 60px rgba(0,0,0,0.28); }
   .auth-panel-logo { display: flex; justify-content: center; margin-bottom: 1rem; }
   .auth-panel-logo .crest { width: 54px !important; height: 54px !important; background: #041c18; }
-  .auth-panel h2 { color: #112420; justify-content: center; text-align: center; font-family: Georgia, "Times New Roman", serif; font-size: 1.35rem; font-weight: 500; margin: 0 0 1.2rem; }
+  .auth-panel h2 { color: #112420; justify-content: center; text-align: center; font-family: Georgia, "Times New Roman", serif; font-size: clamp(1.15rem, 2.5vw, 1.5rem); font-weight: 500; margin: 0 0 1.2rem; }
   #authSection label { color: #43564f; font-size: 0.77rem; font-weight: 700; letter-spacing: 0.02em; margin-bottom: 0.3rem; }
   #authSection input[type="text"], #authSection input[type="email"], #authSection input[type="password"] { background: #fff; color: #112420; border-color: #b9cec4; border-radius: 3px; padding: 0.72rem; }
   #authSection .terms-check { background: #fff; color: #112420; border-color: #c5d7ce; }
@@ -5086,25 +5090,31 @@ def index():
   .landing-light { background: #f8f7f2; color: #112420; padding: clamp(3.5rem, 7vw, 6rem) clamp(1.25rem, 7vw, 7rem); }
   .landing-inner { max-width: 1240px; margin: 0 auto; }
   .section-kicker { color: #866c19; font-size: 0.72rem; font-weight: 900; letter-spacing: 0.22em; text-transform: uppercase; }
-  .section-heading { color: #112420; font-family: Georgia, "Times New Roman", serif; font-size: clamp(2rem, 4vw, 3.2rem); font-weight: 500; line-height: 1.12; margin: 0.55rem 0 2rem; }
-  .identity-layout { display: grid; grid-template-columns: minmax(0,1.1fr) minmax(280px,0.9fr); align-items: stretch; gap: clamp(1.2rem, 3vw, 2.5rem); }
-  .identity-cards { display: grid; gap: 0.9rem; }
+  .section-heading { color: #112420; font-family: Georgia, "Times New Roman", serif; font-size: clamp(1.65rem, 4vw, 3.2rem); font-weight: 500; line-height: 1.12; margin: 0.55rem 0 2rem; }
+  .identity-layout { display: grid; grid-template-columns: minmax(0,3fr) minmax(240px,1fr); align-items: stretch; gap: clamp(1.2rem, 3vw, 2.5rem); }
+  .identity-cards { display: grid; grid-template-columns: repeat(3,minmax(0,1fr)); align-items: stretch; gap: 0.9rem; }
   .identity-card { background: #fff; border: 1px solid #dce5df; border-top: 3px solid #d4af37; padding: 1.25rem 1.35rem; }
   .identity-card h3, .value-card h3 { color: #112420; font-family: Georgia, "Times New Roman", serif; font-size: 1.2rem; font-weight: 600; margin-bottom: 0.55rem; }
   .identity-card p, .value-card p { color: #42554e; font-size: 0.9rem; line-height: 1.72; }
-  .editorial-frame { border: 1px solid #8cc0ad; padding: 0.55rem; background: #fff; min-height: 100%; }
-  .editorial-frame img { width: 100%; height: 100%; min-height: 420px; max-height: 650px; display: block; object-fit: cover; }
+  .editorial-frame { border: 1px solid #8cc0ad; padding: 0.55rem; background: #fff; min-height: 100%; overflow: hidden; }
+  .editorial-frame img { width: 100%; height: 100%; min-height: 420px; max-height: 650px; display: block; object-fit: cover; transition: transform 800ms cubic-bezier(0.2,0.7,0.2,1); }
   .purpose-section { background: #041c18; color: #f8f7f2; padding: clamp(3.5rem, 8vw, 7rem) clamp(1.25rem, 7vw, 7rem); }
   .purpose-layout { display: grid; grid-template-columns: minmax(0,1fr) minmax(280px,0.9fr); align-items: center; gap: clamp(2rem, 6vw, 6rem); }
-  .purpose-copy h2 { color: #f8f7f2; font-family: Georgia, "Times New Roman", serif; font-size: clamp(2rem, 4.1vw, 3.5rem); font-weight: 500; line-height: 1.12; margin: 0.7rem 0 1.3rem; }
+  .purpose-copy h2 { color: #f8f7f2; font-family: Georgia, "Times New Roman", serif; font-size: clamp(1.8rem, 4.8vw, 3.5rem); font-weight: 500; line-height: 1.12; margin: 0.7rem 0 1.3rem; }
   .purpose-copy p { color: #c6d6cf; line-height: 1.85; margin-top: 1rem; }
   .purpose-section .section-kicker { color: #8cc0ad; }
-  .purpose-photo { border: 1px solid #8cc0ad; padding: 0.55rem; }
-  .purpose-photo img { display: block; width: 100%; min-height: 340px; max-height: 560px; object-fit: cover; }
+  .purpose-photo { border: 1px solid #8cc0ad; padding: 0.55rem; overflow: hidden; }
+  .purpose-photo img { display: block; width: 100%; min-height: 340px; max-height: 560px; object-fit: cover; transition: transform 800ms cubic-bezier(0.2,0.7,0.2,1); }
   .values-section { background: #f8f7f2; color: #112420; padding: clamp(3.5rem, 7vw, 6rem) clamp(1.25rem, 7vw, 7rem); }
   .values-section .section-heading { text-transform: uppercase; }
   .values-grid { display: grid; grid-template-columns: repeat(3,minmax(0,1fr)); gap: 1rem; }
   .value-card { background: #fff; border: 1px solid #dce5df; padding: 1.4rem; min-height: 185px; }
+  .identity-card, .value-card { transition: transform 220ms ease, box-shadow 220ms ease, border-color 220ms ease; }
+  @media (hover: hover) {
+    #authSection .identity-card:hover, #authSection .value-card:hover { transform: translateY(-4px); border-color: rgba(212,175,55,0.75); box-shadow: 0 14px 34px rgba(168,132,23,0.16); }
+    .editorial-frame:hover img, .purpose-photo:hover img { transform: scale(1.03); }
+  }
+  #authSection .identity-card:active, #authSection .value-card:active { transform: translateY(-2px); }
   .value-icon { width: 36px; height: 36px; color: #a98417; margin-bottom: 0.8rem; }
   .value-icon svg { width: 100%; height: 100%; fill: none; stroke: currentColor; stroke-width: 1.7; stroke-linecap: round; stroke-linejoin: round; }
   .landing-footer { background: #041c18; color: #f8f7f2; text-align: center; padding: 3.5rem 1.25rem 2rem; border-top: 1px solid rgba(140,192,173,0.25); }
@@ -5113,40 +5123,83 @@ def index():
   .landing-footer-links { display: flex; justify-content: center; flex-wrap: wrap; gap: 1.3rem 2rem; margin-top: 1.8rem; }
   .landing-footer-links button { color: #e4eee8; background: transparent; border: 0; font: inherit; font-size: 0.87rem; cursor: pointer; }
   .landing-footer-links button:hover { color: #f3cf65; }
-  @media (max-width: 900px) {
-    .landing-nav { flex-wrap: wrap; }
-    .landing-nav { display: flex; }
-    .landing-nav-links { order: 3; width: 100%; padding: 0.35rem 0 0.1rem; }
-    .landing-hero { grid-template-columns: 1fr; max-width: 760px; gap: 2.5rem; }
-    .hero-copy { max-width: none; }
+  #authSection .reveal { opacity: 1; transform: none; transition: opacity 650ms ease, transform 650ms cubic-bezier(0.2,0.7,0.2,1); transition-delay: var(--reveal-delay,0ms); }
+  #authSection.reveal-ready .reveal:not(.is-visible) { opacity: 0; transform: translateY(24px); }
+  .identity-card:nth-child(2), .value-card:nth-child(2) { --reveal-delay: 80ms; }
+  .identity-card:nth-child(3), .value-card:nth-child(3) { --reveal-delay: 160ms; }
+  .value-card:nth-child(4) { --reveal-delay: 80ms; }
+  .value-card:nth-child(5) { --reveal-delay: 160ms; }
+  .value-card:nth-child(6) { --reveal-delay: 240ms; }
+  @media (min-width: 960px) {
+    .landing-hero { grid-template-columns: minmax(0,1.1fr) minmax(330px,0.72fr); }
+    .identity-layout { grid-template-columns: minmax(0,3fr) minmax(240px,1fr); }
+    .identity-cards { grid-template-columns: repeat(3,minmax(0,1fr)); }
+    .purpose-layout { grid-template-columns: minmax(0,1fr) minmax(280px,0.9fr); }
+    .values-grid { grid-template-columns: repeat(3,minmax(0,1fr)); }
+  }
+  @media (min-width: 640px) and (max-width: 959px) {
+    .landing-nav { display: flex; flex-wrap: wrap; }
+    .landing-nav-links { order: 3; width: 100%; padding: 0.2rem 0 0; }
+    .landing-hero { grid-template-columns: 1fr; max-width: 760px; gap: 2.5rem; text-align: center; }
+    .hero-copy { max-width: 680px; margin: 0 auto; }
+    .hero-description { margin-left: auto; margin-right: auto; }
+    .hero-actions { justify-content: center; }
+    .auth-panel { width: min(100%,560px); margin: 0 auto; text-align: left; }
     .identity-layout, .purpose-layout { grid-template-columns: 1fr; }
-    .editorial-frame img { min-height: 320px; max-height: 460px; }
-    .purpose-photo img { min-height: 300px; max-height: 440px; }
+    .identity-cards { grid-template-columns: repeat(2,minmax(0,1fr)); }
+    .identity-card:last-child { grid-column: 1 / -1; }
+    .editorial-frame img { min-height: 0; height: clamp(260px,42vw,420px); max-height: 420px; }
+    .purpose-photo img { min-height: 0; height: clamp(260px,42vw,420px); max-height: 420px; }
+    .values-grid { grid-template-columns: repeat(2,minmax(0,1fr)); }
   }
   @media (max-width: 680px) {
     #authSection { margin-top: -0.7rem; }
   }
-  @media (max-width: 600px) {
-    .landing-nav { gap: 0.8rem; }
-    .landing-brand { min-width: 0; }
-    .landing-nav-actions { margin-left: auto; }
-    .landing-nav-actions .btn, .landing-nav-actions .btn-outline { padding: 0.55rem 0.65rem; font-size: 0.75rem; }
-    .landing-nav-links { justify-content: space-between; gap: 0.5rem; }
-    .landing-nav-links a { font-size: 0.76rem; }
+  @media (max-width: 639px) {
+    #authSection button { min-height: 44px; }
+    .landing-hero { grid-template-columns: 1fr; }
+    .landing-nav { display: grid; grid-template-columns: minmax(0,1fr) auto; gap: 0.35rem 0.65rem; min-height: 0; padding: 0.45rem 0.75rem; }
+    .landing-brand { min-width: 0; gap: 0.5rem; }
+    .landing-brand-mark { width: 38px; height: 38px; flex-basis: 38px; }
+    .landing-brand-name { font-size: 0.72rem; letter-spacing: 0.1em; }
+    .landing-brand-tagline { font-size: 0.68rem; }
+    .landing-nav-actions { grid-column: 2; grid-row: 1; gap: 0.35rem; }
+    .landing-nav-actions .btn, .landing-nav-actions .btn-outline { min-height: 44px; padding: 0.35rem 0.5rem; font-size: 0.7rem; }
+    .landing-nav-links { grid-column: 1 / -1; grid-row: 2; order: initial; display: flex; justify-content: space-between; width: 100%; gap: 0.2rem; padding: 0; }
+    .landing-nav-links a { display: flex; align-items: center; min-height: 44px; font-size: clamp(0.68rem,3vw,0.78rem); white-space: nowrap; }
     .landing-hero { padding-top: 3rem; padding-bottom: 3.5rem; }
     .hero-crest { width: 76px; height: 76px; }
     .hero-actions { flex-direction: column; align-items: stretch; }
+    .hero-actions > * { min-height: 44px; display: flex; align-items: center; justify-content: center; text-align: center; }
+    .identity-layout, .identity-cards, .purpose-layout { grid-template-columns: 1fr; }
+    .identity-card:last-child { grid-column: auto; }
+    .identity-card, .value-card { width: 100%; }
+    .editorial-frame img, .purpose-photo img { min-height: 0; height: clamp(220px,68vw,360px); max-height: 360px; }
     .values-grid { grid-template-columns: 1fr; }
     .value-card { min-height: 0; }
+    .landing-light, .purpose-section, .values-section { padding-left: 1rem; padding-right: 1rem; }
+  }
+  @media (max-width: 380px) {
+    .landing-brand-mark { width: 34px; height: 34px; flex-basis: 34px; }
+    .landing-brand-name { font-size: 0.66rem; letter-spacing: 0.06em; }
+    .landing-nav-actions { gap: 0.25rem; }
+    .landing-nav-actions .btn, .landing-nav-actions .btn-outline { padding: 0.3rem 0.38rem; font-size: 0.66rem; }
+    .landing-nav-links { gap: 0; }
+    .landing-nav-links a { font-size: 0.66rem; }
+  }
+  @media (prefers-reduced-motion: reduce) {
+    html { scroll-behavior: auto; }
+    #authSection *, #scrollProgress { transition-duration: 0.01ms !important; animation-duration: 0.01ms !important; animation-iteration-count: 1 !important; }
   }
 </style>
 </head>
 <body>
 <div class="container">
   <div id="authSection">
+    <div id="scrollProgress" role="progressbar" aria-label="Page scroll progress" aria-valuemin="0" aria-valuemax="100" aria-valuenow="0"></div>
     <nav class="landing-nav" aria-label="Main navigation">
       <a class="landing-brand" href="#authSection" aria-label="A&M Group home">
-        <span class="landing-brand-mark"><img src="/static/crest.jpeg" alt="A&amp;M Group Crest" onerror="this.style.display='none'; this.nextElementSibling.style.display='block'" /><span style="display:none;">A&amp;M</span></span>
+        <span class="landing-brand-mark"><img src="/static/crest.jpg" alt="A&amp;M Group Crest" onerror="this.style.display='none'; this.nextElementSibling.style.display='block'" /><span style="display:none;">A&amp;M</span></span>
         <span><span class="landing-brand-name">A&amp;M GROUP</span><span class="landing-brand-tagline" style="display:block;">Impacting Lives</span></span>
       </a>
       <div class="landing-nav-links">
@@ -5161,10 +5214,10 @@ def index():
     </nav>
 
     <section class="landing-hero" aria-labelledby="landing-title">
-      <div class="hero-copy">
-        <img class="hero-crest" src="/static/crest.jpeg" alt="A&amp;M Group Crest" />
+      <div class="hero-copy reveal">
+        <img class="hero-crest" src="/static/crest.jpg" alt="A&amp;M Group Crest" />
         <p class="hero-eyebrow">A&amp;M GROUP</p>
-        <h1 id="landing-title">IMPACTING LIVES</h1>
+        <h1 id="landing-title" class="reveal">IMPACTING LIVES</h1>
         <p class="hero-subtitle">Vision &bull; Purpose &bull; Leadership &bull; Strategic Direction</p>
         <p class="hero-description">Building sustainable businesses that create opportunities, meet essential needs, and make life better for people and communities.</p>
         <div class="hero-actions">
@@ -5173,7 +5226,7 @@ def index():
         </div>
       </div>
 
-      <div class="auth-panel">
+      <div class="auth-panel reveal">
         <div id="authMain">
           <div class="auth-panel-logo"><div class="crest" id="authLogoSlot">A&amp;M</div></div>
           <h2 id="authHeading">Sign In to Trading Terminal</h2>
@@ -5226,23 +5279,23 @@ def index():
     <section class="landing-light" id="who-we-are" aria-labelledby="who-heading">
       <div class="landing-inner">
         <p class="section-kicker">A foundation for lasting impact</p>
-        <h2 class="section-heading" id="who-heading">Who We Are &bull; Our Vision &bull; Our Mission</h2>
+        <h2 class="section-heading reveal" id="who-heading">Who We Are &bull; Our Vision &bull; Our Mission</h2>
         <div class="identity-layout">
           <div class="identity-cards">
-            <article class="identity-card">
+            <article class="identity-card reveal">
               <h3>Who We Are</h3>
               <p>A&amp;M Group is a long-term business vision built around a simple belief: business should do more than generate profit. It should create opportunity, solve real problems, and improve the lives of the people it serves. Our ambition is to develop a responsible group of sustainable businesses that can grow over time while contributing positively to families and communities.</p>
             </article>
-            <article class="identity-card">
+            <article class="identity-card reveal">
               <h3>Our Vision &mdash; Impacting Lives</h3>
               <p>We envision a future in which A&amp;M Group's businesses help people live with greater dignity, opportunity, security, and hope. We want our success to be visible not only in the strength of our companies, but also in the positive difference they make in people's everyday lives.</p>
             </article>
-            <article class="identity-card">
+            <article class="identity-card reveal">
               <h3>Our Mission</h3>
               <p>To build and manage sustainable businesses that meet essential human needs, create fair employment, open doors for future generations, and reinvest responsibly in opportunities that strengthen our communities.</p>
             </article>
           </div>
-          <div class="editorial-frame"><img src="/static/mission-team.jpg" alt="A&amp;M Group Collaboration" onerror="this.style.display='none'" /></div>
+          <div class="editorial-frame reveal"><img src="/static/mission-team.jpg" alt="A&amp;M Group Collaboration" onerror="this.style.display='none'" /></div>
         </div>
       </div>
     </section>
@@ -5251,40 +5304,40 @@ def index():
       <div class="landing-inner purpose-layout">
         <div class="purpose-copy">
           <p class="section-kicker">Empathy into practical, lasting good</p>
-          <h2 id="purpose-heading">The Story Behind Our Purpose</h2>
-          <p>The heart of A&amp;M Group comes from understanding that not every family can afford every opportunity. A childhood experience such as missing a school trip because the money was not available can stay with someone for years. It can remind us that what seems small to one person may mean a great deal to another.</p>
-          <p>That understanding inspires a desire to make life a little easier for people facing hardship: to help a child take part, to help a parent carry a little less worry, to give someone a fair chance at work, and to treat people with dignity. A&amp;M Group does not seek to erase the past; it seeks to turn empathy into practical, lasting good.</p>
+          <h2 id="purpose-heading" class="reveal">The Story Behind Our Purpose</h2>
+          <p class="reveal">The heart of A&amp;M Group comes from understanding that not every family can afford every opportunity. A childhood experience such as missing a school trip because the money was not available can stay with someone for years. It can remind us that what seems small to one person may mean a great deal to another.</p>
+          <p class="reveal">That understanding inspires a desire to make life a little easier for people facing hardship: to help a child take part, to help a parent carry a little less worry, to give someone a fair chance at work, and to treat people with dignity. A&amp;M Group does not seek to erase the past; it seeks to turn empathy into practical, lasting good.</p>
         </div>
-        <div class="purpose-photo"><img src="/static/purpose-trip.jpg" alt="Impacting Lives" onerror="this.style.display='none'" /></div>
+        <div class="purpose-photo reveal"><img src="/static/purpose-trip.jpg" alt="Impacting Lives" onerror="this.style.display='none'" /></div>
       </div>
     </section>
 
     <section class="values-section" id="our-values" aria-labelledby="values-heading">
       <div class="landing-inner">
         <p class="section-kicker">The principles that guide our work</p>
-        <h2 class="section-heading" id="values-heading">OUR 6 CORE VALUES</h2>
+        <h2 class="section-heading reveal" id="values-heading">OUR 6 CORE VALUES</h2>
         <div class="values-grid">
-          <article class="value-card">
+          <article class="value-card reveal">
             <div class="value-icon"><svg viewBox="0 0 24 24" aria-hidden="true"><circle cx="12" cy="8" r="3.2"/><path d="M5 20c.7-3.4 3.1-5.2 7-5.2s6.3 1.8 7 5.2M4 7h2m12 0h2M12 2v2"/></svg></div>
             <h3>Human Dignity</h3><p>Every person deserves to be treated with respect, whatever their circumstances.</p>
           </article>
-          <article class="value-card">
+          <article class="value-card reveal">
             <div class="value-icon"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M12 3 19 6v5c0 4.6-2.8 7.8-7 10-4.2-2.2-7-5.4-7-10V6l7-3Z"/><path d="m9 12 2 2 4-4"/></svg></div>
             <h3>Integrity</h3><p>We aim to do business honestly, keep our commitments, and take responsibility for our decisions.</p>
           </article>
-          <article class="value-card">
+          <article class="value-card reveal">
             <div class="value-icon"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M4 19h16M6 16l4-5 3 3 5-8"/><path d="M15 6h3v3"/></svg></div>
             <h3>Diligence</h3><p>We value disciplined work, learning, patience, and consistency over shortcuts.</p>
           </article>
-          <article class="value-card">
+          <article class="value-card reveal">
             <div class="value-icon"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M12 3 4 7v5c0 4 3.2 7.2 8 9 4.8-1.8 8-5 8-9V7l-8-4Z"/><path d="M8 12h8M12 8v8"/></svg></div>
             <h3>Stewardship</h3><p>We protect capital, use resources carefully, and build businesses that can endure.</p>
           </article>
-          <article class="value-card">
+          <article class="value-card reveal">
             <div class="value-icon"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M12 20s-8-4.4-8-10a4.5 4.5 0 0 1 8-2.8A4.5 4.5 0 0 1 20 10c0 5.6-8 10-8 10Z"/><path d="M8 12h8m-4-4v8"/></svg></div>
             <h3>Service</h3><p>We look for real needs we can meet and practical ways to help.</p>
           </article>
-          <article class="value-card">
+          <article class="value-card reveal">
             <div class="value-icon"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M4 20V8l8-4 8 4v12M8 20v-6h8v6"/><path d="M9 9h.01M15 9h.01"/></svg></div>
             <h3>Opportunity</h3><p>We want our businesses to create jobs, develop skills, and open pathways for others.</p>
           </article>
@@ -5293,7 +5346,7 @@ def index():
     </section>
 
     <footer class="landing-footer">
-      <img class="footer-crest" src="/static/crest.jpeg" alt="A&amp;M Group Crest" />
+      <img class="footer-crest" src="/static/crest.jpg" alt="A&amp;M Group Crest" />
       <p class="footer-motto">A&amp;M GROUP &mdash; Impacting lives, one business, one opportunity, and one person at a time.</p>
       <nav class="landing-footer-links" aria-label="Footer navigation">
         <a href="#who-we-are">Who We Are</a>
@@ -5774,6 +5827,68 @@ def index():
       email.scrollIntoView({ behavior: "smooth", block: "center" });
     }
   }
+  function setupLandingInteractions() {
+    const section = document.getElementById("authSection");
+    if (!section) return;
+    const nav = section.querySelector(".landing-nav");
+    const progress = document.getElementById("scrollProgress");
+    const navLinks = Array.from(section.querySelectorAll(".landing-nav-links a[href^='#']"));
+    const navSections = navLinks.map(link => document.getElementById(link.getAttribute("href").slice(1))).filter(Boolean);
+    let scrollUpdatePending = false;
+
+    function updateScrollState() {
+      const sectionTop = window.scrollY + section.getBoundingClientRect().top;
+      const scrollRange = Math.max(section.offsetHeight - window.innerHeight, 1);
+      const percent = Math.min(100, Math.max(0, ((window.scrollY - sectionTop) / scrollRange) * 100));
+      progress.style.transform = `scaleX(${percent / 100})`;
+      progress.setAttribute("aria-valuenow", String(Math.round(percent)));
+      nav.classList.toggle("is-scrolled", window.scrollY > sectionTop + 12);
+
+      const activeLine = nav.offsetHeight + 80;
+      let activeId = "";
+      navSections.forEach(target => {
+        if (target.getBoundingClientRect().top <= activeLine) activeId = target.id;
+      });
+      navLinks.forEach(link => {
+        const isActive = link.getAttribute("href") === `#${activeId}`;
+        link.classList.toggle("active", isActive);
+        if (isActive) link.setAttribute("aria-current", "location");
+        else link.removeAttribute("aria-current");
+      });
+    }
+
+    function scheduleScrollUpdate() {
+      if (scrollUpdatePending) return;
+      scrollUpdatePending = true;
+      window.requestAnimationFrame(() => {
+        updateScrollState();
+        scrollUpdatePending = false;
+      });
+    }
+
+    window.addEventListener("scroll", scheduleScrollUpdate, { passive: true });
+    window.addEventListener("resize", scheduleScrollUpdate);
+    window.addEventListener("load", scheduleScrollUpdate, { once: true });
+    updateScrollState();
+
+    const revealElements = Array.from(section.querySelectorAll(".reveal"));
+    const motionPreference = window.matchMedia ? window.matchMedia("(prefers-reduced-motion: reduce)") : null;
+    if (typeof window.IntersectionObserver !== "function" || (motionPreference && motionPreference.matches)) {
+      revealElements.forEach(element => element.classList.add("is-visible"));
+      return;
+    }
+
+    section.classList.add("reveal-ready");
+    const revealObserver = new IntersectionObserver(entries => {
+      entries.forEach(entry => {
+        if (!entry.isIntersecting) return;
+        entry.target.classList.add("is-visible");
+        revealObserver.unobserve(entry.target);
+      });
+    }, { threshold: 0.12 });
+    revealElements.forEach(element => revealObserver.observe(element));
+  }
+  setupLandingInteractions();
   function safeStorageGet(key) {
     try { return localStorage.getItem(key); }
     catch (err) { console.warn("Browser storage is unavailable.", err); return null; }
